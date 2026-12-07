@@ -312,7 +312,7 @@ def test_v2_draws_the_line_above_the_answer_and_escapes_it(tmp_path):
     assert got["none"] == got["empty"] == ""
     msg = MILO.split("function msgHTML")[1].split("function sourceLists")[0]
     answer = msg.index('<div class="milo-bubble">${raw(body)}</div>')
-    assert msg.index("${info.policyLine ?") < msg.index("${linkedNote(info)}") < answer, "above Milo's answer text"
+    assert msg.index("${info.policyLine && !info.refused ?") < msg.index("${linkedNote(info)}") < answer, "above Milo's answer text"
 
 
 def test_v2_shows_the_line_as_it_arrives_and_keeps_it_with_the_answer():
