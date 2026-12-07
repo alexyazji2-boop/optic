@@ -14,6 +14,10 @@ RUN apt-get update \
 
 COPY app ./app
 COPY static ./static
+# The terms and privacy text the pages render (app/legal_text.py); counsel's text replaces the placeholders
+COPY legal ./legal
+# The deploy writes the commit into build-info/commit before `railway up` (build-info/README.md); /api/health reads it
+COPY build-info ./build-info
 
 # Don't run as root — the app needs no privileges once it's serving.
 RUN useradd --create-home --shell /usr/sbin/nologin optic && chown -R optic:optic /app
@@ -34,6 +38,11 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 
 ENV PYTHONUNBUFFERED=1
+
+# Two malloc arenas, not one per thread. The memory soak (tests/support/soak, see
+# docs/operations/memory-and-open-files.md) measured 110 to 140 MB less resident
+# memory on this image with it; check allocation-heavy threads after a deploy.
+ENV MALLOC_ARENA_MAX=2
 
 # Where the ledger, the symbol directory and the screener cache live. Declared so
 # a plain `docker run` behaves like the deploy, and so the entrypoint has one

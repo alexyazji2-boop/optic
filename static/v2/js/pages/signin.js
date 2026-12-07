@@ -86,7 +86,7 @@ export async function render(main, route, app) {
       const b = e.target.closest('[data-v2-pk-signin]'); b.disabled = true; b.textContent = 'Waiting for your device...';
       const remember = !!(($('input[name=remember]', main) || {}).checked);
       try { await passkey.signIn({ remember }); await done('in'); }
-      catch (x) { b.disabled = false; b.textContent = 'Sign in with a passkey'; if (!(x && (x.name === 'NotAllowedError' || x.name === 'AbortError'))) { const err = $('#si-err', main); if (err) err.textContent = fail(x, 'The passkey'); } }
+      catch (x) { b.disabled = false; b.textContent = 'Sign in with a passkey'; if (!(x && (x.name === 'NotAllowedError' || x.name === 'AbortError' || x.kind === 'unloading'))) { const err = $('#si-err', main); if (err) err.textContent = fail(x, 'The passkey'); } }
     }
   });
   main.addEventListener('submit', async (e) => {
@@ -99,6 +99,8 @@ export async function render(main, route, app) {
       if (kind === 'up') {
         if (fd.get('password') !== fd.get('confirm')) throw new api.ApiError('bad', 400, 'Those passwords do not match.');
         const r = await api.post('/api/auth/register', { email: fd.get('email'), first_name: fd.get('first_name'), last_name: fd.get('last_name'), password: fd.get('password'), confirm_password: fd.get('confirm'), remember: !!fd.get('remember') });
+        // round three: the optional questions that suggest a level come straight after the form, then where the reader was going
+        p.next = `#/welcome?next=${encodeURIComponent(p.next || '#/')}`;
         await done('in');
         toast(r && r.mail && r.mail.available === false ? 'Account created. Email is not switched on yet, so no confirmation message was sent.' : r && r.verification_sent === false ? 'Account created, but the confirmation email could not be sent. You can request another from Settings.' : 'Account created. A confirmation link is on its way to your inbox.');
         return;
@@ -116,6 +118,9 @@ export async function render(main, route, app) {
         toast('Password changed, and you are signed in.');
       }
     } catch (x) {
+      // the page is reloading or leaving with the request in flight: say nothing and let it finish (round-one
+      // corrections, 2026-11-10: "Could not reach Optic" on a first sign-in that the server never saw)
+      if (x && x.kind === 'unloading') return;
       if (err) err.textContent = fail(x, kind === 'up' ? 'Creating the account' : kind === 'forgot' ? 'The reset link' : kind === 'reset' ? 'The new password' : 'Sign in');
       btn.disabled = false;
       const bad = $('input[name=password]', f) || $('input', f); if (bad) bad.focus();

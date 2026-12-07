@@ -27,6 +27,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from . import public_errors
+from . import health_extra, investor_routes, chart_routes, milo_routes
+from . import legal_text
 from . import (ai, brief as brief_mod, feeds as feeds_mod, legal,
                news as news_mod, paper, session as session_mod)
 from . import figures as figures_mod
@@ -46,9 +48,11 @@ from . import portfolio_intent
 from . import db as accounts_db
 from . import frontend
 from . import metrics as metrics_mod
+from . import usage as usage_mod
 from .auth import admin as auth_admin
 from .auth import config as auth_config
 from .auth import deps as auth_deps
+from .auth import store as auth_store
 from .auth import ratelimit as auth_ratelimit
 from . import feedback as feedback_mod
 from . import ai_store
@@ -436,15 +440,36 @@ _BACKGROUND_JOB = contextvars.ContextVar("optic_background_job", default=False)
 _DAILY_PERIODS = frozenset({"1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"})
 
 
+# Two pools, sized here and not by the machine (round three D2, 2026-11-25). The loop's default executor is
+# min(32, CPUs + 4) threads: six on a two-CPU runner or a small Railway machine. On CI one job-lane batch download
+# held the provider lock for about 26 s, the readers' legs queued on it filled all six threads, and every route that
+# runs through _run waited, so a browser's six connections to the host were all held by them and even the routes
+# that need no thread (/api/milo/stance, /api/personas) could not be reached. A thread dump during the reproduction
+# (two CPUs, a slow batch) showed the loop itself never blocked for a second; the threads were all waiting on locks.
+# So the jobs' lane runs in a bounded pool of its own and can never take a reader's thread, and the readers' pool
+# is installed at startup at a size that does not depend on the machine.
+READER_THREADS = 32
+JOB_THREADS = 8
+_READER_POOL = ThreadPoolExecutor(max_workers=READER_THREADS, thread_name_prefix="reader")
+_JOB_POOL = ThreadPoolExecutor(max_workers=JOB_THREADS, thread_name_prefix="job")
+
+
+def _install_reader_pool() -> None:
+    """The readers' pool as the loop's default executor, whatever the machine's CPU count (see READER_THREADS);
+    asyncio.to_thread uses it too. Called first thing at startup."""
+    asyncio.get_running_loop().set_default_executor(_READER_POOL)
+
+
 def _run(fn, *args, **kwargs):
-    """Push blocking provider/analytics work off the event loop."""
+    """Push blocking provider/analytics work off the event loop: a scheduled job's into the jobs' pool, a reader's
+    into the readers' pool (the loop's default executor, set at startup)."""
     if _BACKGROUND_JOB.get():
         def call():
             with yf_provider_mod.background():
                 return fn(*args, **kwargs)
-    else:
-        def call():
-            return fn(*args, **kwargs)
+        return asyncio.get_running_loop().run_in_executor(_JOB_POOL, call)
+    def call():
+        return fn(*args, **kwargs)
     return asyncio.get_running_loop().run_in_executor(None, call)
 
 
@@ -1216,10 +1241,33 @@ def _macro_calendar_rows() -> List[Dict[str, Any]]:
 # A function rather than a module constant so it can be tested by setting the
 # environment, without reloading app.main — reloading re-registers every startup
 # hook and floods the suite with warnings.
+def _build_info_commit() -> Optional[str]:
+    """The commit the deploy wrote to build-info/commit, or None.
+
+    The evaluation copy ships with `railway up` from a clean clone, which sets none of the platform variables,
+    so /api/health said "dev" for a build that was not. Read once; anything that is not 7 to 40 hex characters is ignored."""
+    global _BUILD_INFO_CACHE
+    if _BUILD_INFO_CACHE is _UNREAD:
+        value = None
+        try:
+            raw = (Path(__file__).resolve().parent.parent / "build-info" / "commit").read_text(encoding="utf-8").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", raw):
+                value = raw[:12].lower()
+        except (OSError, UnicodeDecodeError):
+            value = None
+        _BUILD_INFO_CACHE = value
+    return _BUILD_INFO_CACHE
+
+
+_UNREAD: Any = object()
+_BUILD_INFO_CACHE: Any = _UNREAD
+
+
 def deployed_commit() -> str:
     return (os.environ.get("RAILWAY_GIT_COMMIT_SHA")
             or os.environ.get("SOURCE_VERSION")          # Render
             or os.environ.get("FLY_MACHINE_VERSION")     # Fly
+            or _build_info_commit()                      # written by the deploy (build-info/README.md)
             or "dev")[:12]
 
 
@@ -1264,7 +1312,14 @@ async def health(request: Request) -> Dict[str, Any]:
         # things you want to see rather than infer.
         "booted_at": _BOOTED_AT.isoformat(),
         "uptime_seconds": int((now - _BOOTED_AT).total_seconds()),
+        # Which front end the public gets, and the one setting that changes it (app/frontend.py), so a deploy that
+        # switched it is visible from outside; and whether the three usage signals are being recorded (app/usage.py)
+        "frontend": {"active": frontend.active(), "classic": frontend.classic_on(), "setting": frontend.CLASSIC_SETTING},
+        "usage_capture": usage_mod.capture_on(),
     }
+    # Round three's modes (billing, legal text, alert delivery, the chart feed's history limit, Milo's off-topic set),
+    # each reported by the module that decides it (app/health_extra.py)
+    public["modes"] = health_extra.snapshot(operator=_operator(request))
     assistant = _assistant_status()
     # Where the AI credential comes from, whether Anthropic refused it and the migrations are the operator's
     # diagnostics: a visitor gets whether Milo is on, nothing more (BUG-052, Phase 10)
@@ -4608,6 +4663,7 @@ async def research_book_state() -> Dict[str, Any]:
 
 @app.on_event("startup")
 async def _start_tracker() -> None:
+    _install_reader_pool()
     paper.init_db()
     # Held on the app so the reference isn't garbage-collected mid-flight --
     # asyncio keeps only a weak reference to a bare create_task.
@@ -4646,6 +4702,8 @@ async def _stop_tracker() -> None:
         task = getattr(app.state, name, None)
         if task:
             task.cancel()
+    # the shared Anthropic clients' connection pools (app/ai.py, 2026-11-23)
+    ai.close_shared_clients()
 
 
 # --------------------------------------------------- naming a ticker in chat
@@ -4892,6 +4950,29 @@ def intraday_bars(symbol: str, spec: Dict[str, Any]) -> pd.DataFrame:
     out = pd.concat([older, hours])
     out.attrs.update({**older.attrs, **hours.attrs})
     return out
+
+
+@app.get("/api/sparklines")
+async def sparklines(symbols: str = Query("", description="Up to 30 symbols, comma separated")) -> Dict[str, Any]:
+    """Home's ticker rows' lines in one request (Pass 2): five-minute closes since the open in session, else the last
+    30 daily closes, through the intraday source app/sparklines.py chooses, so a licensed feed slots in there."""
+    from . import sparklines as sparklines_mod
+    want = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
+    want = [s for s in dict.fromkeys(want) if re.fullmatch(r"[A-Z0-9.^=\-]{1,12}", s)][:sparklines_mod.MAX_SYMBOLS]
+    if not want:
+        raise HTTPException(status_code=422, detail="Name at least one symbol.")
+
+    def build() -> Dict[str, Any]:
+        src = sparklines_mod.source(YF_PROVIDER)
+        prev: Dict[str, Optional[float]] = {}
+        for s in want:
+            try:
+                q = YF_PROVIDER.quote(s) or {}
+                prev[s] = q.get("previous_close")
+            except Exception:                                # noqa: BLE001 - the row draws without its direction
+                prev[s] = None
+        return sparklines_mod.build(src, want, session_mod.state(), prev)
+    return await _run(build)
 
 
 @app.get("/api/intraday/{ticker}")
@@ -6140,7 +6221,11 @@ async def daily_bars(ticker: str) -> Dict[str, Any]:
         if df is None or df.empty:
             return {"available": False, "ticker": sym,
                     "reason": "No daily history for {}.".format(sym)}
-        return _bars_body(sym, df, 6)
+        out = _bars_body(sym, df, 6)
+        # how far back the free feed goes and what it adjusts, said under the chart (round three, app/chart_routes.py)
+        listed = (getattr(df, "attrs", None) or {}).get("first_trade_date")
+        out["history"] = chart_routes.history_limit(sym, out["dates"], listed=listed)
+        return out
     return await _run(build)
 
 
@@ -6521,6 +6606,48 @@ async def admin_metrics(request: Request) -> JSONResponse:
     _owner_session_guard(request)
     out = await _run(metrics_mod.overview)
     return JSONResponse(content=out, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/usage-signals")
+async def admin_usage_signals(request: Request) -> JSONResponse:
+    """The owner's three signals as raw counts (app/usage.py): stocks opened from Home, questions to Milo,
+    visits and returns within a week. The same guard as Metrics; counts only, no ids, no addresses."""
+    _owner_session_guard(request)
+    out = await _run(usage_mod.signals)
+    return JSONResponse(content=out, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/usage")
+async def usage_event(request: Request) -> Dict[str, Any]:
+    """One of the page's two usage events (app/usage.py): a stock opened from Home, or a visit. Anyone may send
+    one, signed in or not, because the signals are about readers who have no account yet. What keeps it honest:
+    only the named events, a body of at most 1 KB, a burst limit per reader and one per address (held in memory,
+    never stored), the CSRF check when a session cookie rides along, and nothing personal in the row."""
+    raw = await request.body()
+    if len(raw) > usage_mod.MAX_BODY:
+        raise HTTPException(status_code=413, detail="That usage event is too large.")
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="That usage event is not JSON.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="That usage event is not an object.")
+    event = body.get("event")
+    if event not in usage_mod.CLIENT_EVENTS:
+        raise HTTPException(status_code=400, detail="Unknown usage event.")
+    auth_deps.csrf_guard(request)
+    try:
+        user = auth_deps.current_user(request)
+    except Exception:                                             # noqa: BLE001 - counted as a visitor
+        user = None
+    actor = usage_mod.actor_for(user, body.get("visitor") if isinstance(body.get("visitor"), str) else None)
+    if actor is None:
+        raise HTTPException(status_code=400, detail="A usage event needs a reader.")
+    if not usage_mod.ADDRESSES.allow(auth_ratelimit.client_ip(request)) or not usage_mod.ACTORS.allow(actor[1]):
+        raise HTTPException(status_code=429, detail="Too many usage events. Slow down.")
+    wrote = await _run(usage_mod.record, event, actor, symbol=body.get("symbol"),
+                       source_screen=body.get("screen"), level=body.get("level"))
+    return {"ok": True, "recorded": bool(wrote)}
 
 
 # Resolving a report, one or all. The same guard as reading them, because it is
@@ -7134,6 +7261,30 @@ async def segments_panel(ticker: str,
     return await _run(segments_mod.build, sym, force, sec=lambda: figures_mod.load_via(YF_PROVIDER, sym))
 
 
+@app.get("/api/insiders/{ticker}/history")
+async def insider_history(ticker: str, years: int = Query(5, description="2, 5 or 10")) -> Dict[str, Any]:
+    """One company's open-market insider purchases and sales over 2, 5 or 10 years: Yahoo's latest rows and, before
+    them, the SEC's own Form 4 filings (Pass 2). Makes no SEC request on the reader's time: what is not yet read is
+    read in the background, and `coverage` says how much is still to come."""
+    from . import insider_fill
+    sym = ticker.upper().strip()
+    if not re.fullmatch(r"[A-Z0-9.\-]{1,10}", sym):
+        raise HTTPException(status_code=400, detail="Not a ticker symbol.")
+    if years not in insider_fill.HISTORY_YEARS:
+        raise HTTPException(status_code=422, detail="years must be 2, 5 or 10.")
+
+    def build() -> Dict[str, Any]:
+        failed = False
+        try:
+            raw = YF_PROVIDER.insiders(sym)
+        except Exception:                                    # noqa: BLE001 - the feed down; the SEC may still answer
+            raw, failed = {}, True
+        out = insider_fill.history(sym, raw or {}, years, yahoo_failed=failed)
+        out["yahoo_answered"] = bool((raw or {}).get("transactions"))
+        return out
+    return await _run(build)
+
+
 @app.get("/api/insiders/latest")
 async def insiders_latest(limit: int = Query(40, ge=1, le=200),
                           purchases: bool = Query(True),
@@ -7702,6 +7853,37 @@ async def _with_research(history: List[Dict[str, Any]], context: Optional[Dict[s
     return ctx
 
 
+# Quarterly cash flow in CONTEXT (audit 2026-11-27, F04 follow-up). On the live evaluation copy the real model made no
+# get_cash_flow call for "What were AAPL's Q4 operating cash flow, capex and free cash flow?" on Financials: it
+# answered in one round from the context, where the page's statements held the quarterly lines only as raw arrays,
+# with capital expenditure negative and no capital spending figure, so 12 statements were removed. The server now
+# attaches the same block the tool returns whenever the reader is on Financials or the question is about cash flow.
+CASH_FLOW_WORDS = re.compile(r"\b(cash\s*flows?|capex|capital\s+(?:expenditures?|spending)|free\s+cash|fcf|"
+                             r"operating\s+cash)\b", re.I)
+CASH_FLOW_SECONDS = 8.0
+
+
+async def _with_cash_flow(history: List[Dict[str, Any]], context: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    last = next((t for t in reversed(history or []) if t.get("role") != "assistant"), None)
+    ctx = context or {}
+    focus = ctx.get("focus") if isinstance(ctx.get("focus"), dict) else {}
+    view = focus.get("view") or ctx.get("view") or ctx.get("active_view")
+    asked = bool(CASH_FLOW_WORDS.search(str((last or {}).get("content") or "")))
+    ticker = _research_ticker(ctx)
+    if not ticker or not (asked or view == "financials"):
+        return context
+    try:
+        block = await asyncio.wait_for(
+            _run(milo_data.cash_flow, YF_PROVIDER.financials, PROVIDER.quote, ticker), timeout=CASH_FLOW_SECONDS)
+    except Exception as exc:                                    # noqa: BLE001 - the answer goes out without it
+        logging.getLogger("uvicorn.error").warning("milo cash flow block skipped: %s", exc)
+        return context
+    if block.get("status") != "ok":
+        return context
+    return dict(ctx, cash_flow=dict(block, note="Loaded by the server for this question from the company's cash flow "
+                                                 "statements; the same block get_cash_flow returns."))
+
+
 # The research framework (app/research/): the assessment for the question's
 # mode, computed server-side like the research pack. Bounded: a slow build is
 # skipped and the answer goes out without it rather than waiting.
@@ -8243,15 +8425,31 @@ def ai_allowance(request: Request) -> Dict[str, Any]:
                 "signed_in_allowance": auth_store.PLANS["free"]["ai_calls_per_day"]}
 
 
-def _count_question(request: Request, kind: str) -> None:
-    """A question passed `_spend_guard`: count it for the owner's Metrics page
-    (`kind`: chat, research, scan, portfolio). The owner's own are recorded and
-    left out there. Never raises."""
+def _count_question(request: Request, kind: str, payload: Optional[Dict[str, Any]] = None) -> None:
+    """A question passed `_spend_guard`: the one place it is counted. Writes the `milo_questions` row the owner's
+    Metrics table reads and the `milo_question` usage event the three signals' reader count reads, together
+    (`kind`: chat, research, earnings_brief, scan, investigation, portfolio). `payload` is what the request sent, for
+    the screen, the symbol in focus and the level the event carries; never the question's text. The owner's own are
+    recorded and left out there. Never raises."""
     try:
         user = auth_deps.current_user(request)
     except Exception:                                             # noqa: BLE001
         user = None
     metrics_mod.note_question((user or {}).get("id"), kind)
+    try:
+        given = isinstance(payload, dict)
+        payload = payload if given else {}
+        ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+        focus = ctx.get("focus") if isinstance(ctx.get("focus"), dict) else {}
+        actor = usage_mod.actor_for(user, request.headers.get("x-optic-visitor") or None)
+        if actor is None:
+            return
+        level = knowledge_mod.three(payload.get("mode")) if given else None
+        usage_mod.record("milo_question", actor,
+                         symbol=focus.get("ticker") if isinstance(focus.get("ticker"), str) else None,
+                         source_screen=focus.get("view") if isinstance(focus.get("view"), str) else None, level=level)
+    except Exception:                                             # noqa: BLE001
+        pass
 
 
 def _spend_guard(request: Request) -> None:
@@ -8827,6 +9025,10 @@ def _milo_toolbox(request: Request, context: Optional[Dict[str, Any]] = None,
     }
     if _linked_portfolio_reach(history, context) == "none":
         runners.pop("get_my_portfolio")
+    # Round three: only the tools this screen allows (milo_tools.SCREEN_TOOLS); a tool outside the list is never
+    # offered, and Toolbox.run refuses it if a model names it anyway
+    allowed = set(milo_tools.allowed_for(ai.screen_of(context)))
+    runners = {k: v for k, v in runners.items() if k in allowed}
     return milo_tools.Toolbox(runners=runners)
 
 
@@ -8873,7 +9075,7 @@ _LINKED_KEYS = ("brokerage_portfolio", "brokerage_linked")
 # ("Loaded for your question", "Sources Milo read", the screener's list, the daily brief), and the panel lists them
 # as such, so a browser copy let a page present forged figures as Optic's. No v2 or Classic page sends one
 # (checked 2026-11-02); `framework` and `track_record` are page data and stay.
-_SERVER_KEYS = _LINKED_KEYS + ("auto_loaded", "auto_load_skipped", "question_named", "research", "chart_levels",
+_SERVER_KEYS = _LINKED_KEYS + ("auto_loaded", "auto_load_skipped", "question_named", "research", "cash_flow", "chart_levels",
                                "screen_candidates", "market", "portfolio_summary")
 
 
@@ -8943,12 +9145,20 @@ async def chat(request: Request,
     if too_long:
         raise HTTPException(status_code=413, detail=too_long)      # before the allowance is charged (BUG-112)
     _spend_guard(request)
-    _count_question(request, "chat")
+    _count_question(request, "chat", payload)
     history = payload.get("messages") or []
     context = payload.get("context")
     use_web = bool(payload.get("web"))
     attachments = payload.get("attachments")
-    persona = str(payload.get("persona") or ai.DEFAULT_PERSONA)
+    persona = str(payload.get("persona") or "")
+    if not persona:
+        # a page that sent no stance: the signed-in reader's kept one (round three, user_preferences.milo_stance)
+        try:
+            who = auth_deps.current_user(request)
+            persona = (auth_store.round_three_preferences(who["id"])["milo_stance"] if who else None) or ""
+        except Exception:                                           # noqa: BLE001 - the stance is not worth a failure
+            persona = ""
+    persona = persona or ai.DEFAULT_PERSONA
     # The level and the lens are separate axes and arrive separately. Both are
     # normalised rather than trusted: they come from localStorage, which the
     # reader can edit, and an unknown value has to answer with something.
@@ -9080,12 +9290,15 @@ async def _chat_context(request: Request, history: List[Dict[str, Any]], context
         # sources and neither needs the other's answer, so the slower of the
         # two (not their sum) is what the reader waits for. The linked
         # portfolio too: its sector and earnings lookups run per holding.
-        researched, framed, levelled, linked = await asyncio.gather(
+        researched, framed, levelled, linked, cashed = await asyncio.gather(
             _with_research(history, context, horizon),
             _with_framework(history, context, horizon, attachments),
             _with_take_levels(history, context, horizon),
-            _with_linked_portfolio(request, history, context))
+            _with_linked_portfolio(request, history, context),
+            _with_cash_flow(history, context))
         context = researched
+        if isinstance(cashed, dict) and "cash_flow" in cashed:
+            context = dict(context or {}, cash_flow=cashed["cash_flow"])
         if isinstance(framed, dict) and "framework" in framed:
             context = dict(context or {}, framework=framed["framework"])
         if isinstance(levelled, dict) and "chart_levels" in levelled:
@@ -9095,29 +9308,10 @@ async def _chat_context(request: Request, history: List[Dict[str, Any]], context
     return context
 
 
-# A plain definition: "What is a P/E ratio?", "What does market cap mean?", "What is the difference between a stock
-# and a bond?", "Define implied volatility" (post-demo Phase 08). Not one when the question names a symbol, points
-# at the screen or at the reader ("this", "here", "my"), asks about now ("today", "current"), asks a price or a
-# move, or is about a company ("Apple's margin"). Erring the other way costs nothing but time: the context is
-# gathered as before.
-_DEFINITION = re.compile(
-    r"^(?:what\s+(?:is|are)\s+(?:a|an|the)\s+\S|what\s+(?:is|are)\s+(?!it\b|that\b|this\b)[a-z/&.\- ]{2,40}\??$|"
-    r"what\s+does\s+.{2,50}\s+(?:mean|tell\s+(?:me|us))\b|what'?s\s+(?:a|an)\s+|define\s+|explain\s+(?:what\s+)?(?:a|an)\s+|"
-    r"how\s+does\s+(?:a|an)\s+.{2,40}\s+work\b)", re.I)
-_NOT_DEFINITION = re.compile(
-    r"\b(?:this|these|those|here|my|our|mine|(?<!tell )me|i|today|tonight|now|current(?:ly)?|latest|recent(?:ly)?|yesterday|"
-    r"its|price|prices|priced|trading|worth|doing|moving(?!\s+average)|moved|move)\b|\b(?!what|that|it|there|here|who|how|let)[a-z]+'s\b",
-    re.I)
-
-
+# A plain definition (post-demo Phase 08): the rule lives in app/knowledge.py since round two (2026-11-24), because
+# Milo's answer length for a definition is held there too (knowledge.definition_ceiling).
 def _is_definition(question: str, context: Optional[Dict[str, Any]]) -> bool:
-    q = " ".join(str(question or "").split())
-    if not q or len(q.split()) > 14:
-        return False
-    named = (context or {}).get("question_named") if isinstance((context or {}).get("question_named"), dict) else {}
-    if named.get("symbols") or named.get("unknown"):
-        return False
-    return bool(_DEFINITION.search(q)) and not _NOT_DEFINITION.search(q)
+    return knowledge_mod.is_definition(question, context)
 
 
 @app.post("/api/research")
@@ -9128,7 +9322,7 @@ async def research(request: Request,
     if too_long:
         raise HTTPException(status_code=413, detail=too_long)      # before the allowance is charged (BUG-112)
     _spend_guard(request)
-    _count_question(request, "research")
+    _count_question(request, "research", payload)
     ticker = (payload.get("ticker") or "").upper()
     question = payload.get("question")
     # Research is about a company or the market, never the reader's accounts. The reader's own blocks (a paper book,
@@ -9153,8 +9347,16 @@ async def research(request: Request,
 # matches routes in registration order and the mount at "/" swallows every path
 # after it, so a router added below that line answers nothing at all.
 app.include_router(auth_routes.router)
+# Round three (Pass 3): each workstream's routes in its own module
+app.include_router(investor_routes.router)
+app.include_router(chart_routes.router)
+app.include_router(milo_routes.router)
+app.include_router(legal_text.router)
+app.include_router(alerts_mod.router)
 app.include_router(account_mod.router)
 app.include_router(library_mod.router)
+from . import layouts as layouts_mod  # noqa: E402 - named layouts on the account (Pass 2)
+app.include_router(layouts_mod.router)
 app.include_router(valuation_store.router)
 app.include_router(billing_mod.router)
 app.include_router(brokerage_routes.router)
@@ -9491,7 +9693,10 @@ if STATIC_DIR.exists():
 
     @app.get("/classic", include_in_schema=False)
     async def classic(request: Request) -> Any:
-        """The classic app, always, whatever "/" serves."""
+        """The classic app while OPTIC_CLASSIC is on, whatever "/" serves. Off, v2: an old bookmark or the
+        classic app's own links land on the one front end rather than on a page that is switched off."""
+        if not frontend.classic_on() and (_V2_DIR / "index.html").exists():
+            return _v2_page()
         return _classic_page(request)
 
     @app.get("/v2/", include_in_schema=False)
@@ -9510,6 +9715,10 @@ if STATIC_DIR.exists():
         or a 404, never a v2 file; and every API answer carries
         X-Optic-V2: closed, so a v2 tab left open learns of it at once."""
         path = request.url.path
+        # Classic off: its page, reached by its file name, is v2 too (StaticFiles would serve static/index.html)
+        if not frontend.classic_on() and request.method in ("GET", "HEAD") and path.lower() in ("/index.html", "/classic/") \
+                and (_V2_DIR / "index.html").exists():
+            return _v2_page()
         if frontend.v2_path(path):
             if not frontend.v2_allowed(_is_owner(request)):
                 if frontend.v2_page_path(path) or path.endswith("/"):

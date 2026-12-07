@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 import app.main as m
 from tests.test_frontend_v2_stage0 import V2, _run
 from app import figures as figures_mod
+from tests.support.jsc import run_e
 
 ROOT = V2.parent.parent
 
@@ -94,7 +95,7 @@ def v2_reads(tmp_path):
     """)
 
 
-JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+from tests.support.jsc import JSC
 
 
 def _fn(name):
@@ -103,7 +104,7 @@ def _fn(name):
 
 
 def classic_reads():
-    exe = JSC if os.path.exists(JSC) else shutil.which("jsc")
+    exe = JSC
     if not exe:
         pytest.skip("no JavaScriptCore on this machine")
     prelude = ("function fmt(v, d) { return Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }); }\n"
@@ -116,7 +117,7 @@ def classic_reads():
       for (const k of Object.keys(T)) s[k] = oscShortRead(T[k], now);
       for (const k of Object.keys(L)) l[k] = oscLongRead(L[k], now);
       print('RESULT:' + JSON.stringify({{ s, l }}));"""
-    out = subprocess.run([exe, "-e", prelude + script], capture_output=True, text=True, timeout=60)
+    out = run_e(exe, prelude + script, capture_output=True, text=True, timeout=60)
     assert "RESULT:" in out.stdout, (out.stdout + out.stderr)[-2000:]
     return json.loads(out.stdout.split("RESULT:", 1)[1].split("\n")[0])
 
@@ -306,10 +307,12 @@ def test_the_header_and_the_switch():
     assert "${raw(logoHTML(sym, { lazy: false }))}" in FRAME and "/api/logo/${encodeURIComponent(sym)}" in (JS / "ui/symbols.js").read_text()
     assert "main: `Stage ${r.stage} · ${r.name || ''}`.trim(), tag: r.transition_short || ''" in OVR, "Classic's 'Stage 3 · Topping' and 'breakdown'"
     assert "miloButton('Explain', { ask: st.ask(sym)" in FRAME, "Explain drafts the question; nothing is sent"
-    # the switch swaps the analysis area and names the other view (post-demo Phase 06, BUG-001): it no longer opens folds
-    assert "${adv ? 'Show simple analysis' : 'Show advanced analysis'}</button>" in FRAME and 'data-v2-adv-toggle data-mode="${mode}" aria-controls="ov-analysis"' in FRAME
-    assert "if (e.target.closest('[data-v2-adv-toggle]')) { prefs.setAdvanced(!prefs.advancedOn()); return; }" in DOS, "one state: density"
-    assert "${mode === 'advanced' ? advancedView(sym, c, fund) : simpleView(sym, c)}" in DOS
+    # The switch is retired on the Overview (2026-11-09, decision card B): the level control decides which analysis
+    # shows, and each section of the advanced one is its own Show more below Advanced. It still never opens folds.
+    assert "data-v2-adv-toggle" not in FRAME and "data-v2-adv-toggle" not in DOS
+    assert "const mode = level === 'advanced' ? 'advanced' : 'simple';" in DOS, "one state: the level"
+    # below Advanced the figures, and the words one row away (the visual update, 2026-11-11)
+    assert "${adv ? html`${figuresView(sym, c, level, fund)}${advancedView(sym, c, fund)}` : figuresView(sym, c, level, fund)}" in DOS
     assert "data-adv" not in OVR and "data-adv" not in DOS and 'role="switch"' not in FRAME
 
 

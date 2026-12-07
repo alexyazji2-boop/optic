@@ -37,6 +37,7 @@ import pytest
 
 import app.main as main
 from app import ai, catalysts, feeds
+from tests.support.jsc import run_e
 
 ROOT = Path(__file__).resolve().parent.parent
 NOW = datetime.now(timezone.utc)
@@ -459,7 +460,10 @@ def _record(hours_ago, ok):
     with sqlite3.connect(catalysts.DB_PATH) as conn:
         conn.executescript(catalysts.SCHEMA)
         conn.execute("INSERT INTO catalyst_scans (at, kind, ok) VALUES (?,?,?)",
-                     ((NOW - timedelta(hours=hours_ago)).isoformat(), "scheduled", int(ok)))
+                     # the clock at the call, not at import: scan_due reads the clock when it runs, and a suite that
+                     # spends more than six minutes before this test (the browser journeys run first) moved 5.9 hours
+                     # ago past the six-hour interval (2026-11-09, measured: due came back True)
+                     ((datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat(), "scheduled", int(ok)))
 
 
 def test_a_store_with_no_scans_is_due():
@@ -608,11 +612,11 @@ def _raw_fn(name):
                      APP_RAW, re.M | re.S).group()
 
 
-JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+from tests.support.jsc import JSC
 
 
 def _js(scenario):
-    exe = JSC if os.path.exists(JSC) else shutil.which("jsc")
+    exe = JSC
     if not exe:
         pytest.skip("no JavaScriptCore on this machine")
     src = ("function assert(v, m) { if (!v) throw new Error(m); }\n"
@@ -624,7 +628,7 @@ def _js(scenario):
            + "\n".join(_raw_fn(n) for n in ("esc", "catalystScanLine", "catalystScanProblem",
                                              "catalystEmptyText"))
            + "\n" + scenario + "\nprint('TEST_OK');")
-    out = subprocess.run([exe, "-e", src], capture_output=True, text=True, timeout=30)
+    out = run_e(exe, src, capture_output=True, text=True, timeout=30)
     assert "TEST_OK" in out.stdout, out.stdout + out.stderr
 
 

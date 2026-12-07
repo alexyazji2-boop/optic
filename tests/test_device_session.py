@@ -37,7 +37,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 RAW = (ROOT / "static/app.js").read_text()
-JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+from tests.support.jsc import JSC
+from tests.support.jsc import run_e
 
 A = "0b7c1f9e-0000-4000-8000-00000000000a"
 B = "0b7c1f9e-0000-4000-8000-00000000000b"
@@ -82,7 +83,7 @@ var document = { getElementById: function (id) { return FIELDS[id] || null; } };
 def _run(scenario, boot=True):
     """The section as a page runs it, with `newPage()` standing in for a reload:
     a fresh evaluation over the same storage, as the browser gives it."""
-    exe = JSC if os.path.exists(JSC) else shutil.which("jsc")
+    exe = JSC
     if not exe:
         pytest.skip("no JavaScriptCore on this machine")
     section = _section()
@@ -106,7 +107,7 @@ def _run(scenario, boot=True):
     """ % (json.dumps(section), json.dumps(A), json.dumps(B))
     if boot:
         src += "newPage();\n"
-    out = subprocess.run([exe, "-e", src + scenario + "\nprint('TEST_OK');"],
+    out = run_e(exe, src + scenario + "\nprint('TEST_OK');",
                          capture_output=True, text=True, timeout=60)
     assert "TEST_OK" in out.stdout, out.stdout + out.stderr
 
@@ -517,6 +518,9 @@ SETTINGS = {
     "optic.chart.snap.v1",
     # The rebuilt frontend's chart view: bar range, style, indicators, panes.
     "optic.v2.chart.v1",
+    # round three (2026-11-23): how many charts and which, and the favourite bar sizes, are view settings like the
+    # chart's own; the favourites follow a signed-in reader through the account, as the level does
+    "optic.v2.chart.layout.v1", "optic.v2.chart.intervals.v1",
     # Settings, Motion: Follow system or Reduce (2026-10-24). A device preference, like the theme.
     "optic.v2.motion.v1",
     "optic.v2.workspace.v1",       # Home's workspace: layouts, lock, panels folded on a phone, the linked ticker
@@ -547,6 +551,12 @@ SETTINGS = {
     # Milo's "Find stocks" card pressed: the Scan page reads it once, this tab only, in sessionStorage, and
     # removes it, so a shared #/scan?q= link never spends a Milo message without a press (Phase 02, 2026-10-29).
     "optic.scan.go.v1",
+    # This browser's random visitor id for the owner's usage signals (2026-11-09, core/usage.js): a fact about the
+    # browser, like the passkey flag, not about an account, so it stays put across sign-in and sign-out.
+    "optic.visitor.v1",
+    # A question pressed on a Milo prompt while signed out (ui/miloprompt.js): sessionStorage, this tab only, read
+    # once by the page after sign-in and removed, like the scan go flag above.
+    "optic.milo.ask.v1",
 }
 
 

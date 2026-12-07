@@ -543,8 +543,9 @@ def prompt_for(step: Dict[str, str], n: int, total: int, sym: str, name: str, to
 
 def _sync_client() -> Any:
     """The writers' client, as ai._ask's other callers make theirs: synchronous, retried, within the step's limit."""
-    from anthropic import Anthropic
-    return Anthropic(max_retries=3, timeout=STEP_TIMEOUT)
+    from anthropic import Anthropic  # noqa: F401 - the import is the check that the SDK is installed
+    # the shared client (app/ai.py _sync_client): one connection pool for every step, not one per step
+    return ai._sync_client(max_retries=3, timeout=STEP_TIMEOUT)
 
 
 def answer(prompt: str, level: str) -> Dict[str, Any]:
@@ -642,10 +643,10 @@ def store_new(user_id: str, inv: Dict[str, Any], limit: int) -> Optional[str]:
     rid = db.new_id()
     now = db.utcnow()
     db.execute("INSERT INTO saved_research (id, user_id, title, symbol, content, research_type, created_at, updated_at, "
-               "tickers, ref, summary, payload, item_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               "tickers, ref, summary, payload, item_key, owner_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                (rid, user_id, inv["name"], inv["ticker"], summary_text(inv), KIND, now, now, json.dumps([inv["ticker"]]),
                 json.dumps({"investigation": inv["id"]}), json.dumps(status_of(inv)), json.dumps(inv),
-                "{}:{}".format(KIND, inv["id"])))
+                "{}:{}".format(KIND, inv["id"]), user_id))
     return rid
 
 

@@ -21,6 +21,8 @@ somewhere else. Three structural reasons it cannot host the whole thing:
 One service, built from the `Dockerfile` (`railway.json` pins this so the
 builder cannot guess wrong).
 
+Deploying with `railway up` from a clean clone: run `git rev-parse HEAD > build-info/commit` first, so `/api/health` reports the commit instead of "dev" (the file is gitignored; see `build-info/README.md`).
+
 ### 1. Service
 
 New Project → **Deploy from GitHub repo** → `alexyazji2-boop/optic`.
@@ -279,3 +281,52 @@ Returning visitors see changes immediately: `index.html` is served
 `Cache-Control: no-cache`, so the browser revalidates instead of reusing a
 cached copy. See `tests/test_asset_cache.py` — this regressed once, and a
 stale-HTML bug presents as a deploy that appears to have done nothing.
+
+## Watchlist, Portfolio and the owner report (round three, 2026-11-23)
+
+**Watchlists and alerts are in one place, and Portfolio has one meaning.** Watchlist (`#/watchlist`) holds the lists,
+each name with its alerts of all three kinds beside it (yours, Optic's book, a linked brokerage's), and an Alerts view
+(`#/alerts`) that gathers the three kinds in one list above each kind's own tools. Portfolio (`#/portfolio`) is the
+reader's own books: a linked brokerage first, the Paper Desk second, never hidden, and Optic's three model books last,
+named as Optic's; their full page is `#/models`. The diversification figure follows the book in view.
+
+**One setting brings back the old separate pages: `OPTIC_SEPARATE_ALERTS_AND_MODELS=on`, then restart.** `#/alerts` is
+then headed Alerts as before and `#/portfolio` opens Optic's model books. Nothing is deleted either way; the alert
+stores are unchanged. `GET /api/health` reports which, under `modes.investor_pages`, and the owner's Metrics page
+lists it under "How this site is set".
+
+**The owner report** (`#/owner-report`, the owner only, as Metrics): what people open (the screens the three events
+happen on, and the stocks opened from Home), which level they use, and the three signals, per week and over the last
+30 days, counts only, never a percentage. The address takes `owner_kind` and `owner_id` (the names saved layouts use)
+so the organization round can read one group; today every count is everyone's, and the page says so.
+
+**A first visit opens at Beginner** (it was Intermediate), and every new account is offered six optional questions
+that suggest a level, once: after the sign-up form, or on a band above the page for an account made with Google,
+Apple or a passkey. Only the suggested level, the outcome and that the questions were shown are kept; the answers are
+not.
+
+## One front end, and the usage signals (2026-11-09)
+
+**The new design (v2) is the only front end by default.** With nothing set, every public page address (`/`,
+`/v2/`, `/classic`, `/index.html`) serves v2 to everyone, whatever cookie a browser carries.
+
+**One setting turns Classic back on: `OPTIC_CLASSIC=on`, then restart.** With it on, everything works exactly
+as before this change: `OPTIC_DEFAULT_UI` and `OPTIC_V2_ACCESS` decide what `/` serves, and `/classic` is the
+classic app. Remove the setting (or set it to `off`) and restart to go back to v2 for everyone. Classic's code is
+kept, not deleted, so this is never more than a setting.
+
+How to see which one is live: `GET /api/health` returns
+`"frontend": {"active": "v2", "classic": false, "setting": "OPTIC_CLASSIC"}`, and the owner's Metrics page
+(`#/metrics`) says the same in words at the top.
+
+**The three signals.** From the first deploy of this change Optic records, in its own database and nowhere else:
+a company opened from Home, a question asked of Milo, and the first visit of each day, from which "came back
+within a week" is counted. Signed-out readers are counted by a random id their own browser makes and keeps
+(`optic.visitor.v1`); no question text, IP address or email is ever stored with an event. Raw counts are on the
+owner's Metrics page. Rows are kept 400 days, deleted by the same sweep that already removes expired sessions, and
+deleted with the account when someone deletes theirs. `OPTIC_USAGE_CAPTURE=off` stops recording;
+`/api/health` reports `"usage_capture"`.
+
+**Milo's provider timeout.** `ANTHROPIC_TIMEOUT_SECONDS` and `ANTHROPIC_MAX_RETRIES` are optional; unset, the
+Anthropic SDK's own timeout and five retries apply, as before. The test suite sets them low to play Anthropic
+timing out.

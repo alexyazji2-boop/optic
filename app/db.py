@@ -977,6 +977,127 @@ MIGRATION_20 = [
 ]
 
 
+# The owner's three signals (2026-11-09, app/usage.py): a stock opened from Home, a question to Milo, and the
+# first visit of a day, from which "came back within a week" is counted. A row names a reader by account id or by
+# a random id their browser keeps; never a question's text, an IP address or an email. `user_id` cascades, so the
+# delete-account path takes a signed-in reader's rows with the account; the sweep deletes any row past 400 days.
+MIGRATION_21 = [
+    """
+    CREATE TABLE IF NOT EXISTS usage_event (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        occurred_at   TEXT NOT NULL,
+        actor_kind    TEXT NOT NULL CHECK (actor_kind IN ('signed_in', 'visitor')),
+        actor_ref     TEXT NOT NULL,
+        user_id       TEXT REFERENCES users(id) ON DELETE CASCADE,
+        event         TEXT NOT NULL CHECK (event IN ('home_stock_open', 'milo_question', 'visit')),
+        symbol        TEXT,
+        source_screen TEXT,
+        level         TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS usage_event_at ON usage_event (occurred_at)",
+    "CREATE INDEX IF NOT EXISTS usage_event_actor ON usage_event (event, actor_ref, occurred_at)",
+]
+
+
+# Named workspace layouts kept on the account (Pass 2, 2026-11-17). `owner_kind` and `owner_id` say whose a layout is:
+# today always ('user', the user's id); the organization round (round 6) adds ('org', ...) for layouts shared with a
+# group, without a second table. The body is the workspace's own JSON (panels, spans, heights, link groups), checked
+# and capped by app/layouts.py before it is written.
+MIGRATION_22 = [
+    """
+    CREATE TABLE IF NOT EXISTS workspace_layouts (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        owner_kind  TEXT NOT NULL DEFAULT 'user' CHECK (owner_kind IN ('user', 'org')),
+        owner_id    TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        body        TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL,
+        UNIQUE (owner_kind, owner_id, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS workspace_layouts_user ON workspace_layouts (user_id, updated_at)",
+]
+
+
+# Round three (Pass 3, 2026-11-23). Forward-only and additive: no existing column is altered or dropped, every new
+# column is nullable or has a default, and every existing row keeps its values. tests/test_pass3_migrations.py builds a
+# database at migration 22 with rows in it, migrates, and asserts every old value is unchanged.
+#
+# 23 and 24: watchlists and saved research gain the owner shape `workspace_layouts` already has, so the organization
+# round can add ('org', ...) without a second table. Every existing row is set to its own user; nothing reads
+# owner_kind other than 'user' yet, and no sharing behaviour exists.
+MIGRATION_23 = [
+    "ALTER TABLE watchlists ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'user' CHECK (owner_kind IN ('user', 'org'))",
+    "ALTER TABLE watchlists ADD COLUMN owner_id TEXT",
+    "UPDATE watchlists SET owner_id = user_id WHERE owner_id IS NULL",
+    "CREATE INDEX IF NOT EXISTS watchlists_owner ON watchlists (owner_kind, owner_id)",
+]
+
+MIGRATION_24 = [
+    "ALTER TABLE saved_research ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'user' "
+    "CHECK (owner_kind IN ('user', 'org'))",
+    "ALTER TABLE saved_research ADD COLUMN owner_id TEXT",
+    "UPDATE saved_research SET owner_id = user_id WHERE owner_id IS NULL",
+    "CREATE INDEX IF NOT EXISTS saved_research_owner ON saved_research (owner_kind, owner_id)",
+]
+
+# 25: the reader's round-three preferences. favourite_intervals is a JSON list of chart intervals; milo_stance one of
+# Milo's four stances; level_quiz a JSON object (shown, suggested, outcome, at) and never the answers themselves;
+# alert_email 1 when the reader asked for their own alert digest (read only while the owner's switch is on).
+MIGRATION_25 = [
+    "ALTER TABLE user_preferences ADD COLUMN favourite_intervals TEXT",
+    "ALTER TABLE user_preferences ADD COLUMN milo_stance TEXT",
+    "ALTER TABLE user_preferences ADD COLUMN level_quiz TEXT",
+    "ALTER TABLE user_preferences ADD COLUMN alert_email INTEGER",
+]
+
+# 26: chart layouts kept on the account (one, two or four charts, each slot its own symbol, timeframe and interval).
+# A guest's layout stays in the browser. Capped at 20 per account by the module that writes them.
+MIGRATION_26 = [
+    """
+    CREATE TABLE IF NOT EXISTS chart_layouts (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name        TEXT NOT NULL,
+        count       INTEGER NOT NULL CHECK (count IN (1, 2, 4)),
+        slots       TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL,
+        UNIQUE (user_id, name)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS chart_layouts_user ON chart_layouts (user_id, updated_at)",
+]
+
+# 27: one row per watch hit sent to a reader's own address, so a reader's digest carries each hit once. Written only
+# while the owner's switch (ALERT_DELIVERY_READERS) is on.
+MIGRATION_27 = [
+    """
+    CREATE TABLE IF NOT EXISTS watch_delivery (
+        hit_id      TEXT NOT NULL,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        sent_at     TEXT NOT NULL,
+        PRIMARY KEY (hit_id, user_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS watch_delivery_user ON watch_delivery (user_id, sent_at)",
+]
+
+
+# Audit round (2026-11-27, Q01): a cancellation Stripe schedules with `cancel_at` (not `cancel_at_period_end`) has a
+# date of its own. Add only.
+MIGRATION_28 = ["ALTER TABLE subscriptions ADD COLUMN cancel_at TEXT"]
+
+
+# Audit round (2026-11-28, Q01 backfill): when the row last took its cancellation state from Stripe (a subscription event
+# or one retrieval). A subscription whose cancellation was scheduled before cancel_at was recorded has NULL here and is
+# read from Stripe once. Add only.
+MIGRATION_29 = ["ALTER TABLE subscriptions ADD COLUMN cancel_synced_at TEXT"]
+
+
 MIGRATIONS: List[Tuple[int, str, List[str]]] = [
     (1, "accounts", MIGRATION_1),
     (2, "oauth_pkce", MIGRATION_2),
@@ -998,6 +1119,15 @@ MIGRATIONS: List[Tuple[int, str, List[str]]] = [
     (18, "usage_metrics", MIGRATION_18),
     (19, "knowledge_level", MIGRATION_19),
     (20, "research_library", MIGRATION_20),
+    (21, "usage_signals", MIGRATION_21),
+    (22, "workspace_layouts", MIGRATION_22),
+    (23, "watchlists_owner", MIGRATION_23),
+    (24, "saved_research_owner", MIGRATION_24),
+    (25, "preferences_round_three", MIGRATION_25),
+    (26, "chart_layouts", MIGRATION_26),
+    (27, "watch_delivery", MIGRATION_27),
+    (28, "subscription_cancel_at", MIGRATION_28),
+    (29, "subscription_cancel_synced", MIGRATION_29),
 ]
 
 
@@ -1074,6 +1204,9 @@ def sweep() -> Dict[str, int]:
         counts["activity_days"] = cur.rowcount or 0
         cur = conn.execute("DELETE FROM milo_questions WHERE at < ?", (cutoff,))
         counts["milo_questions"] = cur.rowcount or 0
+        # The usage signals (migration 21, app/usage.py) keep the same 400 days
+        cur = conn.execute("DELETE FROM usage_event WHERE occurred_at < ?", (cutoff,))
+        counts["usage_event"] = cur.rowcount or 0
     return counts
 
 

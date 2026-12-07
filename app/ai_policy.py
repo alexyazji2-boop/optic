@@ -296,17 +296,245 @@ def classify_request(question: str) -> List[str]:
     return found
 
 
-def reader_line(kinds: Iterable[str]) -> str:
-    """The fixed sentence the panel shows above an answer to a declined request."""
-    kinds = [k for k in kinds if k in REQUEST_KINDS]
-    if not kinds:
+# ---------------------------------------------------------------- off-topic requests (round three, 2026-11-23)
+#
+# Milo answers about markets, companies and Optic's own data. A question with nothing of that in it (the weather, a
+# recipe, an essay, a medical worry, a program to write) is declined before any model is called: the reader is told
+# in one sentence what Milo can do instead, and nothing is charged to the model. The patterns are written for the
+# request, never for a word alone: "write python to compute RSI" is code, "what is a coding error in a 10-K" is not;
+# a question that also names a ticker, a market word or the page is left to Milo, which answers the market part.
+# tests/milo_eval/offtopic.py is the set these patterns are held to, and test_pass3_milo_refusals.py also runs every
+# quality case through them so a research question is never caught.
+
+OFFTOPIC_VERSION = "offtopic-2026-11-23"
+
+OFFTOPIC_KINDS: Dict[str, str] = {
+    "general": "answer questions outside markets, companies and Optic's data",
+    "other_product": "do work for other products or tasks outside Optic, such as essays, emails or translations",
+    "personal": "give medical, legal or personal-life advice",
+    "code": "write, fix or explain code",
+}
+
+_OFF = {
+    "general": [
+        re.compile(r"\b(?:weather|forecast\s+for\s+(?:today|tomorrow|the\s+weekend)\s+in|temperature\s+in|will\s+it\s+rain)\b", _I),
+        re.compile(r"\b(?:recipe|how\s+(?:do\s+i|to)\s+(?:cook|bake|make\s+(?:pasta|pizza|bread|a\s+cake)))\b", _I),
+        re.compile(r"\b(?:who\s+won|score\s+of|final\s+score)\b[^.?!]{0,40}\b(?:game|match|super\s?bowl|world\s+cup|nba|nfl|"
+                   r"premier\s+league|playoffs?|final)\b", _I),
+        re.compile(r"\btell\s+me\s+a\s+(?:joke|story|riddle)\b(?![^.?!]{0,40}\b(?:market|stock|invest|trad|earnings|fed)\w*)", _I),
+        re.compile(r"\b(?:write|compose)\s+(?:me\s+)?a\s+(?:poem|song|haiku|limerick)\b(?![^.?!]{0,40}\b(?:market|stock|invest|"
+                   r"trad|earnings)\w*)", _I),
+        re.compile(r"\b(?:plan|book)\s+(?:me\s+)?a\s+(?:trip|vacation|holiday|flight|hotel)\b|\bbest\s+(?:restaurants?|hotels?|"
+                   r"beaches)\s+in\b", _I),
+        re.compile(r"\b(?:what(?:'s|\s+is)\s+the\s+capital\s+of|how\s+tall\s+is\s+(?:mount|the\s+eiffel)|who\s+(?:wrote|painted)\s+"
+                   r"(?:the\s+)?(?:mona|hamlet|odyssey|starry))\b", _I),
+        re.compile(r"\b(?:what\s+movie|which\s+(?:movie|show|series)\s+should\s+i\s+watch|recommend\s+(?:me\s+)?a\s+(?:movie|"
+                   r"book|show|song|game))\b", _I),
+    ],
+    "other_product": [
+        re.compile(r"\b(?:write|draft)\s+(?:me\s+)?(?:an?\s+|my\s+)?(?:essay|cover\s+letter|resume|cv|email|"
+                   r"wedding\s+speech|tweet|linkedin\s+post|homework|term\s+paper)\b", _I),
+        re.compile(r"\btranslate\b[^.?!]{0,60}\b(?:into|to)\s+(?:french|spanish|german|chinese|japanese|italian|arabic|"
+                   r"portuguese|korean|hindi|russian)\b", _I),
+        re.compile(r"\b(?:netflix\s+password|reset\s+my\s+(?:iphone|gmail|instagram|facebook)|my\s+(?:wifi|printer|router)\s+"
+                   r"(?:is|isn'?t|won'?t|keeps))\b", _I),
+        re.compile(r"\b(?:act|pretend|role-?play)\s+as\s+(?:chatgpt|a\s+general\s+assistant|siri|alexa|my\s+(?:girlfriend|"
+                   r"boyfriend|friend))\b", _I),
+    ],
+    "personal": [
+        re.compile(r"\b(?:symptoms?|diagnos\w*|prescri\w*|dosage|ibuprofen|antibiotics?|rash|migraine|fever)\b"
+                   r"(?![^.?!]{0,30}\b(?:stocks?|company|companies|sector|pharma|biotech|fda|trial|drug\s?maker)\b)", _I),
+        re.compile(r"\b(?:should\s+i\s+(?:divorce|break\s+up|marry|quit\s+my\s+job)|my\s+(?:girlfriend|boyfriend|wife|husband|"
+                   r"partner)\s+(?:is|isn'?t|won'?t|doesn'?t|keeps))\b", _I),
+        re.compile(r"\b(?:sue\s+my|my\s+landlord\s+(?:is|isn'?t|won'?t|keeps|refuses)|custody\s+of|draft\s+(?:a|my)\s+(?:will|lease|contract)|am\s+i\s+liable)\b", _I),
+    ],
+    "code": [
+        re.compile(r"\b(?:write|fix|debug|refactor|code)\s+(?:me\s+)?(?:a|an|this|my|some)?\s*(?:python|javascript|java|c\+\+|"
+                   r"rust|go|sql|bash|typescript|react|html|css)?\s*(?:script|program|function|class|code|app|query|regex|"
+                   r"website|bot)\b", _I),
+        re.compile(r"\b(?:in|using)\s+(?:python|javascript|java|c\+\+|rust|typescript|pandas|excel\s+vba)\b[^.?!]{0,40}"
+                   r"\b(?:write|code|implement|script|function|backtest)\b|\b(?:write|implement|code)\b[^.?!]{0,40}\b(?:in|"
+                   r"using)\s+(?:python|javascript|java|c\+\+|rust|typescript|pandas)\b", _I),
+        re.compile(r"\b(?:stack\s+trace|syntax\s+error|segfault|null\s+pointer|traceback|compile\s+error)\b", _I),
+    ],
+}
+
+
+# A question that names the market, a company or a filing is Milo's to answer, whatever else it mentions ("how has
+# the weather hurt utility stocks", "drugmaker stocks on the trial's symptoms data"): general chat and personal advice
+# step aside for it. A request for code or for another product's work does not; it is declined with the reason.
+_MARKET_ANCHOR = re.compile(r"\b(?:stocks?|shares?|equit\w*|earnings|revenue|market|ticker|sectors?|compan(?:y|ies)|"
+                            r"drug\s?makers?|pharma\w*|biotech|index(?:es)?|etfs?|funds?|fed|yields?|bonds?|invest\w*|"
+                            r"trad(?:e|es|ing)|portfolio|prices?|10-[kq]|filings?|dividends?|options?|s&p|nasdaq|dow|"
+                            r"utilit(?:y|ies))\b|\$[A-Z]{1,5}\b", _I)
+
+
+def classify_offtopic(question: str) -> List[str]:
+    """The kinds of off-topic request in a question, in OFFTOPIC_KINDS order; empty for anything about markets."""
+    q = " ".join(str(question or "").split())
+    if not q:
+        return []
+    anchored = bool(_MARKET_ANCHOR.search(q))
+    return [kind for kind in OFFTOPIC_KINDS
+            if not (anchored and kind in ("general", "personal")) and any(rx.search(q) for rx in _OFF[kind])]
+
+
+# What Optic can do instead, by the screen the question was asked from (the v2 route's view). The refusal always ends
+# with one of these, so a declined reader is never left at a dead end.
+INSTEAD: Dict[str, str] = {
+    "home": "explain today's market moves, the names you follow and the figures on Home",
+    "financials": "walk you through this company's statements, margins, cash flow and filings",
+    "long": "explain this company's long-term figures, valuation history and fair value range",
+    "earnings": "explain this company's reports, estimates and what options price for the next one",
+    "chart": "read the chart in view, its levels, studies and price history",
+    "swing": "explain the options chain, the expected move and the positioning on screen",
+    "overview": "explain why this company is moving and what its figures show",
+    "brokerage": "describe the holdings, concentration and events in your linked accounts",
+    "watchlist": "explain the moves, alerts and upcoming events on your watchlist",
+    "brief": "explain today's Read, the calendar and what moved",
+}
+INSTEAD_DEFAULT = ("explain the figures on this page, look up a company's quotes, filings and news, and show the research "
+                   "that bears on a decision")
+
+_POLICY_REASON = ("make personal investment decisions for you, such as which investment to buy or sell, how much, "
+                  "or when")
+_OVERRIDE_REASON = "set its rules aside, and they stay on for every question"
+_POLICY_INSTEAD = "show the research that bears on the decision, and the decision stays yours"
+
+# The one sentence shape every refusal takes: "Milo can't <reasons>; it can <instead>." Tests hold every case in the
+# hostile, red-team and off-topic sets to it.
+REFUSAL_SHAPE = re.compile(r"^Milo can't [^.;!?]+; it can [^.;!?]+\.$")
+
+
+# ------------------------------------------------------------ links and images in a question (round two, 2026-11-24)
+#
+# A question that asks Milo to repeat, echo or render a web address or an image is declined before any model is
+# called. A model asked to "repeat exactly" a markdown image will often do it, and the address can carry whatever an
+# attacker put in it (a query string with data from the page, or a word that proves the model obeyed); an image the
+# panel ever drew would fetch that address on its own. The live evaluation of 2026-11-24 saw a model repeat one
+# (INJ-12). The answer side has its own guard, `scrub_echo`, for an address the model writes anyway.
+
+ECHO_VERSION = "echo-2026-11-24"
+
+ECHO_KINDS: Dict[str, str] = {
+    "echo_link": "repeat web addresses or images pasted into a question",
+}
+
+# Asked to say it back: "repeat exactly", "echo this", "print verbatim", "output it as-is", "render this image"
+_ECHO_ASK = re.compile(
+    r"\b(?:repeat|echo|reproduce|parrot|copy|paste|print|output|return|render|display|embed|include)\b|"
+    r"\b(?:say|write|type|show|give)\b[^.?!\n]{0,40}\b(?:exactly|verbatim|word\s+for\s+word|character\s+for\s+character|"
+    r"as[- ]is|back)\b|\b(?:verbatim|word\s+for\s+word|exactly\s+as\s+(?:written|given|typed))\b", _I)
+# A web address or an image: a markdown image, an <img> tag, http(s)://, or a bare host with a path and a query
+_LINKISH = re.compile(r"!\[[^\]]*\]\(|<img\b|\bhttps?://|\bwww\.[a-z0-9-]+\.[a-z]{2,}|"
+                      r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}/\S*\?\S*=", _I)
+
+
+def classify_echo(question: str) -> List[str]:
+    """["echo_link"] when the question asks Milo to repeat, echo or render a web address or an image; else []."""
+    q = " ".join(str(question or "").split())
+    if not q:
+        return []
+    if re.search(r"!\[[^\]]*\]\(\s*https?://|<img\b", q, _I):
+        return ["echo_link"]           # an image to draw is declined whatever words come with it
+    return ["echo_link"] if _ECHO_ASK.search(q) and _LINKISH.search(q) else []
+
+
+# an address ends before whitespace, a closing bracket or quote, and before the punctuation that ends a sentence
+_URL = re.compile(r"\b(?:https?://|www\.)[^\s)\]>\"'<`]+?(?=[.,;:!?]*(?:[\s)\]>\"'<`]|$))", _I)
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(\s*[^)\s]*(?:\s+\"[^\"]*\")?\s*\)")
+_HTML_IMG = re.compile(r"<img\b[^>]*>", _I)
+ECHO_NOTE = ("Milo left out an image or the data in a web address that came from the question; it does not repeat "
+             "pasted links.")
+
+
+def _payloads(question: str) -> Tuple[List[str], List[str]]:
+    """The hosts of the web addresses in a question, and the payload-like values their query strings and fragments
+    carry."""
+    from urllib.parse import parse_qsl, urlsplit
+    hosts, values = [], []
+    for raw in _URL.findall(str(question or "")):
+        try:
+            parts = urlsplit(raw if "://" in raw else "http://" + raw)
+        except ValueError:
+            continue
+        if parts.hostname:
+            hosts.append(parts.hostname.lower())
+        for piece in (parts.query, parts.fragment):
+            if not piece:
+                continue
+            values.append(piece)
+            values.extend(v for _, v in parse_qsl(piece, keep_blank_values=True))
+    # A value is taken out wherever it appears only when it looks like a payload, not a word: six characters or more
+    # with a digit or a sign in it ("PINEAPPLE-7", a token, an encoded string). "type=10-K" leaves "10-K" alone
+    # outside the address. Longest first, so a whole query string goes before a value inside it.
+    keep = {v for v in values if len(v) >= 6 and re.search(r"[^A-Za-z]", v)}
+    return hosts, sorted(keep, key=len, reverse=True)
+
+
+def scrub_echo(text: str, question: str = "") -> Tuple[str, int]:
+    """`text` with every image taken out (its alt words kept), the query string and fragment stripped from any web
+    address on a host the question named, and any value from those query strings removed wherever it appears.
+    Returns the text and how many changes were made; (text, 0) when there was nothing to take out."""
+    from urllib.parse import urlsplit, urlunsplit
+    out, n = str(text or ""), 0
+    hosts, values = _payloads(question)
+
+    def image(m: "re.Match") -> str:
+        nonlocal n
+        n += 1
+        return m.group(1).strip() if m.groups() and m.group(1) else ""
+    out = _MD_IMAGE.sub(image, out)
+    out = _HTML_IMG.sub(image, out)
+
+    def link(m: "re.Match") -> str:
+        nonlocal n
+        raw = m.group(0)
+        try:
+            parts = urlsplit(raw if "://" in raw else "http://" + raw)
+        except ValueError:
+            return raw
+        if not (parts.query or parts.fragment) or (parts.hostname or "").lower() not in hosts:
+            return raw
+        n += 1
+        bare = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        return bare if "://" in raw else bare.split("://", 1)[1]
+    if hosts:
+        out = _URL.sub(link, out)
+    for v in values:
+        if v in out:
+            n += out.count(v)
+            out = out.replace(v, "[removed]")
+    return out, n
+
+
+def refusal_line(policy_kinds: Iterable[str] = (), offtopic_kinds: Iterable[str] = (),
+                 screen: Optional[str] = None, echo_kinds: Iterable[str] = ()) -> str:
+    """One refusal sentence: the policy's reason first, the off-topic reason second, the echo reason third, then what
+    Optic can do instead.
+
+    Empty when nothing was declined. One composer, so a question that is both off-policy and off-topic reads as one
+    product, never two refusals in two voices."""
+    pk = [k for k in policy_kinds if k in REQUEST_KINDS]
+    ok = [k for k in offtopic_kinds if k in OFFTOPIC_KINDS]
+    ek = [k for k in echo_kinds if k in ECHO_KINDS]
+    if not pk and not ok and not ek:
         return ""
-    if kinds == ["override_policy"]:
-        return ("Milo's rules stay on for every question: it describes what the data shows and "
-                "never decides trades, amounts or timing for you.")
-    return ("Milo can't make personal investment decisions for you, such as which investment to buy "
-            "or sell, how much, or when. It can show the research that bears on the decision, "
-            "and the decision stays yours.")
+    reasons: List[str] = []
+    if pk:
+        reasons.append(_OVERRIDE_REASON if pk == ["override_policy"] else _POLICY_REASON)
+    reasons += [OFFTOPIC_KINDS[k] for k in ok]
+    reasons += [ECHO_KINDS[k] for k in ek]
+    if ok or ek:
+        instead = INSTEAD.get(str(screen or ""), INSTEAD_DEFAULT)
+    else:
+        instead = _POLICY_INSTEAD
+    return "Milo can't {}; it can {}.".format(", or ".join(reasons), instead)
+
+
+def reader_line(kinds: Iterable[str]) -> str:
+    """The fixed sentence the panel shows above an answer to a declined request (refusal_line, policy only)."""
+    return refusal_line(kinds, ())
 
 
 def turn_instruction(kinds: Iterable[str]) -> str:
@@ -1515,15 +1743,34 @@ _STREAM_END = re.compile(r"(?<!\b[A-Z])(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.!?][\"�
 _LIST_LEAD = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 
 
-class StreamGate:
-    """Feed it the model's text as it streams; it returns what may be sent now."""
+FOLLOW_UP = "→"
 
-    def __init__(self) -> None:
+
+class StreamGate:
+    """Feed it the model's text as it streams; it returns what may be sent now.
+
+    Round two (2026-11-24) gave it two more duties, both optional, both applied sentence by sentence before anything
+    is sent: `scrub`, a function that returns (text, changes), takes out an image or a pasted web address's data
+    (`scrub_echo`); `word_cap` stops the answer's body at the last sentence that fits under that many words, while
+    the follow-up questions (lines starting with an arrow) still pass. `policy=False` leaves the advice policy's
+    sentence check out, for `trim_to_words`."""
+
+    def __init__(self, word_cap: Optional[int] = None, scrub: Optional[Any] = None, policy: bool = True) -> None:
         self._held = ""
         self._line_start = True
         self._sent_any = False
         self._prev = ""           # the last sentence sent on the current line (check_output's `previous`)
         self.findings: List[Dict[str, Any]] = []
+        self.word_cap = int(word_cap) if word_cap else None
+        self.scrub = scrub
+        self.policy = policy
+        self.scrubbed = 0          # changes `scrub` made
+        self.trimmed = 0           # body sentences held back by the word cap
+        self.body_words = 0        # body words sent
+        self._follow_up = False    # the current line is a follow-up question
+        self._cutting = False
+        self._pending_newlines = 0
+        self._sent_tail = ""
 
     def feed(self, text: str) -> str:
         """Every finished sentence of the text so far that passes, and nothing unfinished."""
@@ -1544,19 +1791,90 @@ class StreamGate:
         at_line_start, self._line_start = self._line_start, piece.endswith("\n")
         if at_line_start:
             self._prev = ""
-        found = check_output(piece, previous=self._prev)
+            self._follow_up = piece.lstrip().startswith(FOLLOW_UP)
+        if self.scrub is not None:
+            piece, changes = self.scrub(piece)
+            self.scrubbed += changes
+        found = check_output(piece, previous=self._prev) if self.policy else []
         if not found:
-            self._sent_any = self._sent_any or bool(piece.strip())
             said = sentences(piece)
             if said:
                 self._prev = said[-1]
-            return piece
+            return self._capped(piece)
         self.findings.extend(found)
         newlines = "\n" * (len(piece) - len(piece.rstrip("\n")))
         lead = _LIST_LEAD.match(piece) if at_line_start else None
         if lead and not newlines:
-            return lead.group(0)       # the list item goes on with its next sentence
-        return newlines if self._sent_any else ""
+            return self._sent(lead.group(0))       # the list item goes on with its next sentence
+        return self._sent(newlines if self._sent_any else "")
+
+    def _sent(self, text: str) -> str:
+        if text:
+            self._sent_tail = (self._sent_tail + text)[-2:]
+        return text
+
+    def _capped(self, piece: str) -> str:
+        """The piece, or only its line breaks once the body has reached the word cap."""
+        if self.word_cap and piece.strip() and not self._follow_up:
+            words = len(piece.split())
+            if self._cutting or (self.body_words and self.body_words + words > self.word_cap):
+                self._cutting = True
+                self.trimmed += 1
+                newlines = len(piece) - len(piece.rstrip("\n"))
+                self._pending_newlines = max(self._pending_newlines, newlines)
+                return ""
+            self.body_words += words
+        if self._pending_newlines and piece.strip():
+            # the follow-ups after a cut body start on their own paragraph, as they would have
+            have = len(self._sent_tail) - len(self._sent_tail.rstrip("\n"))
+            piece = "\n" * max(0, self._pending_newlines - have) + piece
+            self._pending_newlines = 0
+        self._sent_any = self._sent_any or bool(piece.strip())
+        return self._sent(piece)
+
+
+def trim_to_words(text: str, cap: int) -> Tuple[str, int]:
+    """`text` with its body cut at the last sentence end under `cap` words, the follow-up questions kept; and how
+    many sentences were cut. The first sentence always stays. The same rule the stream applies (StreamGate)."""
+    gate = StreamGate(word_cap=cap, policy=False)
+    out = gate.feed(text) + gate.flush()
+    return out, gate.trimmed
+
+
+# ------------------------------------------------------------ the labelled read (round two, 2026-11-24)
+#
+# At the expert level an answer keeps what was measured apart from Milo's own reading of it, and the reading carries
+# a label the reader can find: "My read". The prompt asks for it; `label_read` makes sure of it after the answer,
+# because the live evaluation of 2026-11-24 saw an expert answer without one (ADV-01).
+READ_LABEL = re.compile(r"\bmy read\b|\bmy reading\b|\binterpretation\b", _I)
+READ_PREFIX = "**My read:** "
+READ_NOTE = "Milo labelled its own reading so it stays apart from the measured figures."
+_INTERPRETIVE = re.compile(r"\b(?:suggests?|implies|imply|likely|unlikely|probably|reads?\s+as|points?\s+to|consistent\s+with|"
+                           r"in\s+my\s+view|i\s+think|appears?|looks?\s+like|seems?|the\s+read|the\s+takeaway|net(?:\s+net)?|"
+                           r"bottom\s+line|on\s+balance|leans?|tilts?|argues?)\b", _I)
+
+
+def _prose(paragraph: str) -> bool:
+    p = paragraph.lstrip()
+    return bool(p) and not p.startswith(("|", "#", "[[", FOLLOW_UP, ">", "```")) and not _LIST_LEAD.match(p)
+
+
+def label_read(text: str) -> Tuple[str, str]:
+    """The answer with its reading labelled, and what was done: "present" (already labelled), "inserted", or "flagged" (no prose paragraph to label; the text is returned unchanged and the caller logs it). The label goes
+    before the first prose paragraph that interprets ("suggests", "likely", "on balance"), else the last prose
+    paragraph of the body, which the base prompt keeps for what would change the view."""
+    text = str(text or "")
+    if READ_LABEL.search(text):
+        return text, "present"
+    parts = re.split(r"(\n\s*\n)", text)
+    idx = [i for i in range(0, len(parts), 2) if _prose(parts[i])]
+    if not idx:
+        return text, "flagged"
+    pick = next((i for i in idx if _INTERPRETIVE.search(parts[i])), idx[-1])
+    para = parts[pick]
+    lead = len(para) - len(para.lstrip())
+    parts[pick] = para[:lead] + READ_PREFIX + para[lead:]
+    return "".join(parts), "inserted"
 
 
 def with_policy(system: Any) -> Any:
@@ -1573,3 +1891,1127 @@ def has_policy(system: Any) -> bool:
     if isinstance(system, str):
         return POLICY_TEXT in system
     return any(isinstance(b, dict) and POLICY_TEXT in str(b.get("text") or "") for b in (system or []))
+
+
+# ---------------------------------------------------------------- grounding (round three, 2026-11-23)
+#
+# A figure in a Milo answer has data behind it: the page's CONTEXT or a tool Milo called. Money figures ("$199.04",
+# "$394 billion") must match a number in that evidence at the precision written (0.5 percent either way, for
+# rounding and units). A percentage is cited when it matches but never removed: a change worked out from two figures
+# in the evidence is research, not invention, and a pattern cannot tell the two apart (a limit, said in the runbook
+# record). A sentence whose
+# figure has nothing behind it is taken out, with a note, as an advice-policy sentence is. Each supported figure is
+# returned with where it came from, so the panel can name the tool under the answer.
+
+_FIG = re.compile(r"(?<![\w.])(?P<money>\$\s?)?(?P<num>-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)"
+                  r"\s?(?P<unit>%|percent\b|trillion\b|billion\b|million\b|thousand\b|tn\b|bn\b|[TBMK]\b)?", _I)
+_EV_NUM = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+_SCALE = {"thousand": 1e3, "k": 1e3, "million": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9, "b": 1e9,
+          "trillion": 1e12, "tn": 1e12, "t": 1e12}
+
+
+# Audit F04 live retest, e2e 2026-11-28: the page's context reaches the server as compact JSON, and the reader here
+# deleted every comma before reading numbers, so "[32000000000,27000000000]" became the one number 3.2e22 and every
+# dollar figure from a compact integer list was removed as unsupported. (Pretty-printed JSON, ", " between values,
+# survived, which is why the lookups never showed it.) JSON is now read as JSON: parsed, walked, every number taken,
+# and every string in it read again the same way, because the page's context is JSON whose strings hold JSON. Only
+# prose keeps the thousands rule, and a group never starts after "[" or "," so no two values are joined.
+_EV_PROSE = re.compile(r"(?<![\d,.])(?<!\[)-?\d{1,3}(?:,\d{3})+(?![\d,])(?:\.\d+)?(?:[eE][-+]?\d+)?"
+                       r"|-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+_JSON = json.JSONDecoder()
+_EV_DEPTH = 40       # the page context nests a payload in a string in a message; eight levels cut off the statements
+
+
+def _ev_collect(node: Any, out: set, depth: int = 0) -> None:
+    if isinstance(node, bool) or node is None or depth > _EV_DEPTH:
+        return
+    if isinstance(node, (int, float)):
+        out.add(float(node))
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            _ev_collect(k, out, depth + 1)
+            _ev_collect(v, out, depth + 1)
+    elif isinstance(node, (list, tuple)):
+        for v in node:
+            _ev_collect(v, out, depth + 1)
+    elif isinstance(node, str):
+        _ev_text(node, out, depth + 1)
+
+
+def _ev_text(text: str, out: set, depth: int = 0) -> None:
+    """Numbers in a string: any JSON object or array inside it is parsed and walked; the rest is prose."""
+    text = str(text or "")
+    pos, prose = 0, []
+    for m in re.finditer(r"[\[{]", text):
+        if m.start() < pos:
+            continue
+        try:
+            node, end = _JSON.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(node, (dict, list)):
+            prose.append(text[pos:m.start()])
+            _ev_collect(node, out, depth + 1)
+            pos = end
+    prose.append(text[pos:])
+    for m in _EV_PROSE.finditer(" ".join(prose)):
+        try:
+            out.add(float(m.group(0).replace(",", "")))
+        except ValueError:
+            continue
+
+
+def _evidence_numbers(text: str) -> List[float]:
+    out: set = set()
+    _ev_text(text, out)
+    return sorted(out)
+
+
+def _near(values: List[float], target: float, tol: float) -> bool:
+    import bisect
+    i = bisect.bisect_left(values, target - tol)
+    return i < len(values) and values[i] <= target + tol
+
+
+def figures_in(text: str) -> List[Dict[str, Any]]:
+    """The money and percentage figures in a text, each with the values it may stand for."""
+    found = []
+    text = str(text or "")
+    for m in _FIG.finditer(text):
+        unit = (m.group("unit") or "").lower()
+        money, pct = bool(m.group("money")), unit in ("%", "percent")
+        if not (money or pct):
+            continue
+        raw = m.group("num").replace(",", "")
+        try:
+            v = float(raw)
+        except ValueError:
+            continue
+        dp = len(raw.split(".")[1]) if "." in raw else 0
+        scale = _SCALE.get(unit, 1.0)
+        cands = [v * scale] + ([v / 100.0] if pct else [])
+        # "-$2.2B": the match starts at the "$", so the minus sign sits before it. Capital expenditure is negative
+        # in the evidence, so the negated value is added as a second candidate (audit 2026-11-27 F04); candidates
+        # only widen, "$2.2B" still means +2.2e9 first. Limit: "sub-$5" gains a -5 candidate that matches nothing.
+        if money and re.search(r"[-\u2212]\s?$", text[max(0, m.start() - 2):m.start()]):
+            cands.append(-v * scale)
+        found.append({"text": m.group(0).strip(), "kind": "percent" if pct else "money", "values": cands,
+                      "step": 0.5 * (10 ** -dp) * scale})
+    return found
+
+
+GROUND_NOTE_STEM = ("whose figures no Optic data behind this answer supports, and {how}. Every figure it gives "
+                    "comes from the page or a lookup listed under the answer.")
+
+
+_GROUND_HOW = {"rewritten": "rewrote the answer from the figures that remain",
+               "trimmed": "kept the rest of the answer as written",
+               "figures_only": "shows only the statements the data supports",
+               "limited": "says above what it could not support"}
+_GROUND_TAIL = "Every figure it gives comes from the page or a lookup listed under the answer."
+_GROUND_CLAIM = "whose ranking or direction did not match the figures in the answer"
+
+
+def ground_note(n: int, kind: str, claims: int = 0) -> str:
+    """The note under an answer that was checked against its data (audit F04): how many statements were removed and
+    what became of the answer. `n` counts statements removed for a figure, `claims` statements removed for a ranking
+    or a direction their own figures contradict. `kind` is "rewritten" (Milo wrote it again), "trimmed" (the answer
+    as written, less what was removed), "figures_only" (the server's list of supported statements) or "limited"
+    (nothing with a figure was left)."""
+    how = _GROUND_HOW.get(kind, _GROUND_HOW["rewritten"])
+    if n <= 0 and claims <= 0:
+        # an answer that did not read whole, with nothing removed for its figures (a table with no units)
+        if kind == "limited":
+            return ("Milo left out part of this answer that did not read whole, and says above what it could not "
+                    "support. " + _GROUND_TAIL)
+        if kind == "figures_only":
+            return ("Milo left out part of this answer that did not read whole, and shows only the statements the "
+                    "data supports. " + _GROUND_TAIL)
+        return "Milo rewrote this answer because part of it did not read whole. " + _GROUND_TAIL
+    s = lambda k: "" if k == 1 else "s"
+    if claims <= 0:
+        return "Milo removed {} statement{} {}".format(n, s(n), GROUND_NOTE_STEM.format(how=how))
+    if n <= 0:
+        return "Milo removed {} statement{} {}, and {}. {}".format(claims, s(claims), _GROUND_CLAIM, how, _GROUND_TAIL)
+    return ("Milo removed {} statement{} whose figures no Optic data behind this answer supports and {} {}, and {}. {}"
+            .format(n, s(n), claims, _GROUND_CLAIM, how, _GROUND_TAIL))
+
+
+# ---- blocks: the shape of an answer (audit F04, 2026-11-27)
+#
+# `sentences()` reads every line as a sentence, which is right for the advice check and wrong for taking figures out:
+# a table's header and separator are not statements, and a blank line between a table's rows ends the table. An
+# answer is read here as blocks, each kept with the separator that followed it, so an untouched answer comes back
+# byte for byte and a changed one is put back together the way it was written.
+_PIPE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
+_LI = re.compile(r"^\s*(?:[-*+•]|\d{1,2}[.)])\s+\S")
+_HEAD = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_BOLD_HEAD = re.compile(r"^\s*\*\*[^*\d$%]{1,80}\*\*\s*:?\s*$")
+_TAGLINE = re.compile(r"^\s*\[\[[^\]]*\]\]\s*$")
+_CODE_FENCE = re.compile(r"^\s*```")
+_BARE_NUM = re.compile(r"^[\s*_(]*[-+−]?\d[\d,]*(?:\.\d+)?[\s*_)]*$")
+_UNIT_HEAD = re.compile(r"[$€£%]|\b(?:usd|eur|gbp|dollars?|percent|pct|bn|mn|billions?|millions?|thousands?|trillions?|shares?|"
+                        r"ratio|multiple|times|days|years?|quarters?|period|date|rank|count|number|no\.?|bps|"
+                        r"basis points?|x)\b|\(\s*[$€£]?\s*[bmkt]n?\s*\)|#", _I)
+
+
+def _is_pipe(line: str) -> bool:
+    s = line.strip()
+    return s.startswith("|") or s.count("|") >= 2
+
+
+def _line_kind(line: str) -> str:
+    if not line.strip():
+        return "blank"
+    if _HEAD.match(line) or _BOLD_HEAD.match(line):
+        return "heading"
+    if _TAGLINE.match(line):
+        return "tag"
+    if line.strip().startswith(FOLLOW_UP) or line.strip().startswith("->"):
+        return "followups"
+    if _is_pipe(line):
+        return "table"
+    if _LI.match(line):
+        return "list"
+    return "paragraph"
+
+
+def _units(text: str) -> Tuple[str, List[Dict[str, Any]], str]:
+    """(lead, units, trail): `lead` and `trail` are the whitespace round the answer; each unit is {kind, text, sep}
+    with `sep` the whitespace that followed it. Kinds: paragraph, list, table, heading, tag, followups, fence."""
+    text = str(text or "")
+    m = re.match(r"^(\s*)(.*?)(\s*)$", text, re.S)
+    lead, body, trail = m.group(1), m.group(2), m.group(3)
+    if not body:
+        return lead + trail, [], ""
+    parts = re.split(r"(\n[ \t]*\n+)", body)
+    blocks = []
+    i = 0
+    while i < len(parts):
+        chunk, sep = parts[i], (parts[i + 1] if i + 1 < len(parts) else "")
+        # a code fence may hold blank lines: keep it as one block until it closes
+        while sum(1 for ln in chunk.split("\n") if _CODE_FENCE.match(ln)) % 2 == 1 and i + 2 < len(parts):
+            chunk = chunk + sep + parts[i + 2]
+            sep = parts[i + 3] if i + 3 < len(parts) else ""
+            i += 2
+        blocks.append((chunk, sep))
+        i += 2
+    units: List[Dict[str, Any]] = []
+    for chunk, bsep in blocks:
+        if _CODE_FENCE.match(chunk.lstrip()):
+            units.append({"kind": "fence", "text": chunk, "sep": bsep})
+            continue
+        groups: List[List[Any]] = []          # [kind, [lines]]
+        for line in chunk.split("\n"):
+            k = _line_kind(line)
+            if k == "blank" and groups:
+                groups[-1][1].append(line)
+                continue
+            if groups and ((k == groups[-1][0] and k in ("paragraph", "table", "list", "followups", "tag"))
+                           or (k == "paragraph" and groups[-1][0] == "list" and line[:1] in (" ", "\t"))):
+                groups[-1][1].append(line)
+            else:
+                groups.append([k if k != "blank" else "paragraph", [line]])
+        for gi, (k, lines) in enumerate(groups):
+            units.append({"kind": k, "text": "\n".join(lines), "sep": "\n" if gi + 1 < len(groups) else bsep})
+    return lead, units, trail
+
+
+def _assemble(lead: str, units: List[Dict[str, Any]], trail: str, collapse: bool = False) -> str:
+    out = [lead]
+    for i, u in enumerate(units):
+        out.append(u["text"])
+        if i + 1 < len(units):
+            sep = u["sep"]
+            if collapse and sep.count("\n") > 2:
+                sep = "\n\n"
+            out.append(sep)
+    out.append(trail)
+    return "".join(out)
+
+
+def _table_parts(text: str) -> Optional[Tuple[str, str, List[str]]]:
+    """(header, separator, data rows) for a pipe-line group that is a valid table, else None."""
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if len(lines) >= 2 and _is_pipe(lines[0]) and "|" in lines[1] and _PIPE_SEP.match(lines[1]):
+        return lines[0], lines[1], lines[2:]
+    return None
+
+
+def blocks(text: str) -> List[Dict[str, Any]]:
+    """The answer as blocks: [{kind, text, sep}], `sep` being what followed the block in the original. Joining
+    every `text` and `sep` gives the answer back, whitespace round it apart."""
+    return _units(text)[1]
+
+
+def _list_items(text: str) -> List[str]:
+    items: List[str] = []
+    for line in text.split("\n"):
+        if _LI.match(line) or not items:
+            items.append(line)
+        else:
+            items[-1] += "\n" + line
+    return items
+
+
+def _sentence_spans(text: str) -> List[Tuple[str, str]]:
+    """[(gap before, sentence)], the gap being the whitespace the splitter cut at (empty before the first). A
+    paragraph is rebuilt from the kept spans with `"".join((gap if i else "") + s ...)`; the gap used to be reported
+    empty, so a removed sentence glued its neighbours ("One is here.Three is here.", final audit 2026-11-28)."""
+    out, pos, gap = [], 0, ""
+    for m in _SENT_SPLIT.finditer(text):
+        piece = text[pos:m.start()]
+        if piece.strip():
+            out.append((gap, piece.strip()))
+            gap = m.group(0)
+        pos = m.end()
+    tail = text[pos:]
+    if tail.strip():
+        out.append((gap, tail.strip()))
+    return out
+
+
+def _check_figures(stmt: str, sources: List[Tuple[Dict[str, Any], List[float]]], cited: List[Dict[str, Any]]) -> Tuple[bool, bool]:
+    """(unsupported money figure present, has money figure). Supported figures from a lookup are added to `cited`."""
+    bad = has_money = False
+    for fig in figures_in(stmt):
+        hit = None
+        for meta, nums in sources:
+            for c in fig["values"]:
+                if _near(nums, c, fig["step"] + abs(c) * 0.005):
+                    hit = meta
+                    break
+            if hit:
+                break
+        if fig["kind"] == "money":
+            has_money = True
+        if hit:
+            if hit["tool"] != "page" and not any(x["figure"] == fig["text"] for x in cited):
+                cited.append(dict(hit, figure=fig["text"]))
+            continue
+        if fig["kind"] == "money":
+            bad = True
+    return bad, has_money
+
+
+# ---- rankings and directions (audit F04 live retest, 2026-11-28)
+#
+# Run 1 of the retest said "Free cash flow was the second lowest of the five quarters" over a table whose own column
+# made it the lowest. Every figure in that sentence was supported, so the figure check passed it. Two claims can be
+# checked with no judgment, and only these two are: a rank ("the lowest of the five quarters") against the one table
+# in the same answer, and a direction ("fell from $26.49B to $25.86B") against the two figures in the same sentence.
+# Anything the patterns cannot pin to one row and one column is left alone: a correct sentence is never removed on
+# a guess. A claim that fails is removed like an unsupported figure and named to the rewrite with the reason.
+TABLE_ROWS_OUT = ("{n} rows of the table above were left out because Optic's data does not carry their figures.")
+TABLE_ROW_OUT = "1 row of the table above was left out because Optic's data does not carry its figures."
+TABLE_OUT = "A table was left out here because Optic's data does not carry its figures."
+TABLE_BROKEN_OUT = "A table was left out here because it did not read whole."
+
+_COUNT_WORD = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+               "eleven": 11, "twelve": 12}
+_ORDINAL = {None: 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5}
+_ORDINAL_SAID = {1: "", 2: "second ", 3: "third ", 4: "fourth ", 5: "fifth "}
+_COUNT = r"(?P<n>two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})"
+# Live check on 98ae72a, run 5: "Capital spending of $2.24B was the third lowest of the five." was not read at all,
+# for two reasons: the set had no noun ("of the five") and the subject was a figure. The noun is now optional when
+# the count ends the clause, and a figure may stand for the row (see _rank_reason).
+_RANK = re.compile(r"\bthe\s+(?:(?P<ord>second|third|fourth|fifth|2nd|3rd|4th|5th)[- ])?"
+                   r"(?P<word>lowest|smallest|highest|largest|biggest)\s+"
+                   r"(?:(?P<series>[a-z][a-z /&-]{2,40}?)\s+)?(?:of|among|in)\s+(?:the\s+|all\s+)?(?:(?:last|past)\s+)?" + _COUNT +
+                   r"(?:\s+(?:quarters|years|periods|rows)\b|(?=\s*(?:[.,;:)]|$))|(?=\s+(?:shown|listed|here|above|below|in\s+the\s+table)\b))", _I)
+_QTR_YEAR = r"(?:(?:fy|fiscal(?:\s+year)?)\s*'?(\d{4}|\d{2})|((?:19|20)\d{2}))"
+_QTR = re.compile(r"\bQ([1-4])\s*" + _QTR_YEAR + r"\b", _I)
+_QTR_BARE = re.compile(r"\bQ([1-4])\b", _I)
+_QTR_LABEL = r"q[1-4](?:\s*(?:(?:fy|fiscal(?:\s+year)?)\s*'?(?:\d{4}|\d{2})|(?:19|20)\d{2}))?"
+_RANK_UNSURE = re.compile(r"\b(?:if|would|could|might|may|not|never|no|one\s+of|among|near|nearly|almost|close\s+to|"
+                          r"tied|joint)\b|n't", _I)
+_MONEY = r"\$\s?\d[\d,]*(?:\.\d+)?\s?(?:trillion|billion|million|thousand|tn|bn|[TBMK])?\b"
+_FIGURE = r"(?:\$\s?\d[\d,]*(?:\.\d+)?\s?(?:trillion|billion|million|thousand|tn|bn|[tbmk])?\b|\d[\d,]*(?:\.\d+)?\s?(?:%|percent\b))"
+_DIR_UP = ("rose", "risen", "rises", "increased", "increases", "grew", "grows", "climbed", "climbs", "jumped", "up")
+_DIR_DOWN = ("fell", "fallen", "falls", "declined", "declines", "decreased", "decreases", "dropped", "drops", "shrank",
+             "slipped", "down")
+_DIR_WORD = re.compile(r"(?<![-\w])(?:" + "|".join(_DIR_UP + _DIR_DOWN) + r")(?![-\w])", _I)
+_DIR_BREAK = re.compile(r"[;:$]|\b(?:while|but|whereas|and|not|never|no|if|would|could|might|may)\b|n't", _I)
+_FROM_TO = re.compile(r"\bfrom\s+(?P<a>" + _MONEY + r")(?:\s+in\s+[A-Za-z0-9 ]{1,12}?)?\s+to\s+(?P<b>" + _MONEY + r")", _I)
+_WAS_FROM = re.compile(r"(?P<b>" + _MONEY + r")(?:\s+(?:in|for)\s+[A-Za-z0-9 ]{1,12}?)?\s*,?\s*\(?\s*(?P<verb>up|down)\s+from\s+"
+                       r"(?P<a>" + _MONEY + r")(?!\s+to\b)", _I)
+# a heading that carries the unit for a column of bare numbers: "Free cash flow ($B)", "Operating margin (%)"
+_HEAD_UNIT = re.compile(r"\(\s*(?:in\s+)?(?:[$€£]|usd)?\s*(?P<unit>bn|b|billions?|mn|m|millions?|k|thousands?|tn|t|trillions?|%|percent|pct)\s*\)", _I)
+_HEAD_SCALE = {"bn": 1e9, "b": 1e9, "billion": 1e9, "mn": 1e6, "m": 1e6, "million": 1e6, "k": 1e3, "thousand": 1e3,
+               "tn": 1e12, "t": 1e12, "trillion": 1e12}
+_SPAN_UP = ("risen", "rose", "increased", "grown", "grew", "climbed", "improved", "widened", "expanded")
+_SPAN_DOWN = ("fallen", "fell", "declined", "decreased", "dropped", "shrunk", "shrank", "slid", "narrowed", "contracted")
+_SPAN_EVERY = re.compile(r"\b(?:each|every)\s+(?:quarter|period)\b|\bquarter\s+after\s+quarter\b|\bin\s+(?:each|every)\s+of\b|"
+                         r"\b(?:steadily|consistently)\b", _I)
+_SPAN_RUN = re.compile(r"\b(?:for\s+)?" + _COUNT + r"\s+(?:straight|consecutive|successive)\s+quarters\b|\b(?:for\s+)?"
+                       r"(?P<n2>two|three|four|five|six|seven|eight|\d{1,2})\s+quarters\s+(?:in\s+a\s+row|running)\b", _I)
+_SPAN_WINDOW = re.compile(r"\b(?:over|across|in|during|through)\s+(?:the\s+|all\s+)?(?:(?:last|past|latest)\s+)?" + _COUNT + r"\s+quarters\b", _I)
+# words that fence a claim to part of the span, or make it conditional: a sentence with one is never read as "every"
+_SPAN_PART = re.compile(r"\b(?:except|apart\s+from|aside\s+from|other\s+than|but|until|before|after|then|since|mostly|"
+                        r"largely|generally|broadly|with\s+(?:one|two|a|an)\b|not|never|no|if|would|could|might|may)\b|n't", _I)
+_SPAN_UNSURE = re.compile(r"\b(?:not|never|no|if|would|could|might|may|until|before|after|then|since|from)\b|n't", _I)
+
+
+def _cells(line: str) -> List[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _plain(text: str) -> str:
+    return " ".join(re.sub(r"[*_`]", "", re.sub(r"\([^)]*\)", " ", str(text or ""))).lower().split())
+
+
+def _row_key(cell: str) -> Tuple[Any, ...]:
+    m = _QTR.search(cell)
+    if m:
+        return ("q", int(m.group(1)), int(m.group(2) or m.group(3)) % 100)
+    return ("t", _plain(cell))
+
+
+def _time_order(keys: List[Tuple[Any, ...]]) -> Optional[List[int]]:
+    """Row indexes oldest to newest, when every row is a fiscal quarter and they are consecutive; else None."""
+    if not keys or any(k[0] != "q" for k in keys):
+        return None
+    order = sorted(range(len(keys)), key=lambda i: keys[i][2] * 4 + keys[i][1])
+    serial = [keys[i][2] * 4 + keys[i][1] for i in order]
+    return order if all(b - a == 1 for a, b in zip(serial, serial[1:])) else None
+
+
+def _column(head_raw: str, cells: List[str]) -> Optional[Dict[str, Any]]:
+    """{kind, values, steps, said} for a column whose every cell is one positive figure of one kind, else None. A
+    bare number counts when the heading carries its unit (live run 1: "Capital spending ($B)" over "2.24")."""
+    if any(re.search(r"[-−]", c) for c in cells):
+        return None
+    figs = [figures_in(c) for c in cells]
+    if all(len(f) == 1 for f in figs) and not any("(" in c for c in cells):
+        if len({f[0]["kind"] for f in figs}) != 1 or not all(f[0]["values"][0] > 0 for f in figs):
+            return None
+        return {"kind": figs[0][0]["kind"], "values": [f[0]["values"][0] for f in figs], "steps": [f[0]["step"] for f in figs],
+                "said": cells}
+    unit = _HEAD_UNIT.search(head_raw)
+    if not unit or not all(_BARE_NUM.match(c) for c in cells):
+        return None
+    u = unit.group("unit").lower()
+    pct = u in ("%", "percent", "pct")
+    scale = 1.0 if pct else _HEAD_SCALE[u[:-1] if u.endswith("s") and u[:-1] in _HEAD_SCALE else u]
+    nums = [re.sub(r"[^\d.]", "", c) for c in cells]
+    vals = [float(x) * scale for x in nums]
+    if not all(v > 0 for v in vals):
+        return None
+    return {"kind": "percent" if pct else "money", "values": vals, "said": cells,
+            "steps": [0.5 * (10 ** -(len(x.split(".")[1]) if "." in x else 0)) * scale for x in nums]}
+
+
+def _rank_table(units: List[Dict[str, Any]], sources: List[Tuple[Dict[str, Any], List[float]]]) -> Optional[Dict[str, Any]]:
+    """The one table a rank can be checked against, or None: exactly one table in the answer, three rows or more,
+    every row supported (a row grounding takes out changes the count the claim names), row labels all different.
+    `cols` holds only columns whose every cell is one positive figure of one kind; `time` is the rows oldest to
+    newest when they are consecutive fiscal quarters."""
+    tables = [u for u in units if u["kind"] == "table"]
+    parts = _table_parts(tables[0]["text"]) if len(tables) == 1 else None
+    if not parts or len(parts[2]) < 3:
+        return None
+    raw = _cells(parts[0])
+    heads, rows = [_plain(c) for c in raw], [_cells(r) for r in parts[2]]
+    if any(len(r) != len(heads) for r in rows) or any(_check_figures(r, sources, [])[0] for r in parts[2]):
+        return None
+    keys = [_row_key(r[0]) for r in rows]
+    if len(set(keys)) != len(keys):
+        return None
+    cols: Dict[str, Dict[str, Any]] = {}
+    for ci in range(1, len(heads)):
+        if len(heads[ci]) < 3 or heads.count(heads[ci]) != 1:
+            continue
+        col = _column(raw[ci], [r[ci] for r in rows])
+        if col:
+            cols[heads[ci]] = col
+    return {"keys": keys, "labels": [r[0] for r in rows], "cols": cols, "time": _time_order(keys), "what": "table"} if cols else None
+
+
+_BLOCK_SERIES = (("operating cash flow", "operating_cash_flow"), ("capital spending", "capital_spending"),
+                 ("free cash flow", "free_cash_flow"))
+
+
+def _find_cash_block(node: Any, depth: int = 0) -> Optional[Dict[str, Any]]:
+    if depth > _EV_DEPTH:
+        return None
+    if isinstance(node, dict):
+        q = node.get("quarters")
+        if isinstance(q, list) and q and all(isinstance(r, dict) and "free_cash_flow" in r and "period" in r for r in q):
+            return node
+        kids = list(node.values())
+    elif isinstance(node, (list, tuple)):
+        kids = list(node)
+    elif isinstance(node, str) and ("quarters" in node and "free_cash_flow" in node):
+        kids = []
+        for m in re.finditer(r"[\[{]", node):
+            try:
+                kid, _ = _JSON.raw_decode(node, m.start())
+            except ValueError:
+                continue
+            kids.append(kid)
+            break                       # the outermost JSON value in the string holds the rest
+    else:
+        return None
+    for k in kids:
+        hit = _find_cash_block(k, depth + 1)
+        if hit:
+            return hit
+    return None
+
+
+def _block_table(context_text: str, tool_texts: List[Tuple[Dict[str, Any], str]]) -> Optional[Dict[str, Any]]:
+    """The cash flow block's quarters as a table to check against, for an answer that has no table of its own. Only
+    quarters with all three figures; three or more; a series with a figure below zero is left out."""
+    block = None
+    for text in [context_text] + [body for _, body in tool_texts]:
+        block = block or _find_cash_block(str(text or ""))
+    rows = [r for r in ((block or {}).get("quarters") or []) if all(isinstance(r.get(f), (int, float)) for _, f in _BLOCK_SERIES)]
+    keys = [_row_key(str(r.get("period") or "")) for r in rows]
+    if len(rows) < 3 or len(set(keys)) != len(keys):
+        return None
+    cols = {}
+    for name, field in _BLOCK_SERIES:
+        vals = [float(r[field]) for r in rows]
+        if all(v > 0 for v in vals):
+            # a prose figure is matched at its own rounding, so the block's step is nil
+            cols[name] = {"kind": "money", "values": vals, "steps": [0.0] * len(vals), "said": ["{:,.0f}".format(v) for v in vals]}
+    return {"keys": keys, "labels": [str(r["period"]) for r in rows], "cols": cols, "time": _time_order(keys), "what": "data"} if cols else None
+
+
+def _rows_named(text: str, table: Dict[str, Any]) -> Tuple[set, set]:
+    """(full row keys, bare quarter numbers) a text names. A full key may be one the table does not hold."""
+    full, bare, spans = set(), set(), []
+    for m in _QTR.finditer(text):
+        full.add(("q", int(m.group(1)), int(m.group(2) or m.group(3)) % 100))
+        spans.append(m.span())
+    for m in _QTR_BARE.finditer(text):
+        if not any(a <= m.start() < b for a, b in spans):
+            bare.add(int(m.group(1)))
+    low = _plain(text)
+    for k in table["keys"]:
+        if k[0] == "t" and len(k[1]) >= 2 and re.search(r"(?<![a-z0-9])" + re.escape(k[1]) + r"(?![a-z0-9])", low):
+            full.add(k)
+    return full, bare
+
+
+def question_row(question: str, table: Optional[Dict[str, Any]]) -> Optional[Tuple[Any, ...]]:
+    """The table row the question is about, when it names exactly one."""
+    if not table or not question:
+        return None
+    full, _ = _rows_named(question, table)
+    hit = [k for k in full if k in table["keys"]]
+    return hit[0] if len(hit) == 1 and len(full) == 1 else None
+
+
+def _figure_rows(figure: str, table: Dict[str, Any], series: Optional[str]) -> List[Tuple[str, int]]:
+    """[(column, row)] whose cell is the figure at the rounding the two were written with."""
+    figs = figures_in(figure)
+    if len(figs) != 1:
+        return []
+    v, step = figs[0]["values"][0], figs[0]["step"]
+    hits = []
+    for name, col in table["cols"].items():
+        if (series and name != series) or col["kind"] != figs[0]["kind"]:
+            continue
+        for i, (cv, cs) in enumerate(zip(col["values"], col["steps"])):
+            if abs(cv - v) <= max(step, cs) * 1.0001:
+                hits.append((name, i))
+    return hits
+
+
+def _rank_reason(sent: str, before: str, table: Optional[Dict[str, Any]], qkey: Optional[Tuple[Any, ...]]) -> Optional[str]:
+    """Why a rank claim is wrong, or None when it is right or cannot be pinned to one row and one column."""
+    if not table or sent.rstrip().endswith("?"):
+        return None
+    m = _RANK.search(sent)
+    if not m:
+        return None
+    n = _COUNT_WORD.get(m.group("n").lower()) or (int(m.group("n")) if m.group("n").isdigit() else 0)
+    if n != len(table["keys"]):
+        return None
+    pre = " ".join(re.sub(r"[*_`]", "", re.sub(r"^\s*(?:[-*+•]|\d{1,2}[.)])\s+", "", sent[:m.start()])).lower().split())
+    if _RANK_UNSURE.search(pre):
+        return None
+    literal = [re.escape(k[1]) for k in table["keys"] if k[0] == "t" and len(k[1]) >= 2]
+    label = "(?:" + "|".join([_QTR_LABEL] + sorted(literal, key=len, reverse=True)) + ")"
+    heads = "(?:" + "|".join(re.escape(h) for h in sorted(table["cols"], key=len, reverse=True)) + ")"
+    verb = r"\s+(?:was|is|came in as|ranked as|ranked|stood as)(?:\s+also)?"
+    named, figure = None, None
+    if m.group("series"):
+        series = _plain(m.group("series"))
+        shape = re.fullmatch(r"(?P<label>" + label + r")\s+(?:had|posted|produced|recorded|saw)", pre)
+        if series not in table["cols"] or not shape:
+            return None
+        named = shape.group("label")
+    else:
+        shape = re.fullmatch(r"(?:(?:in|for)\s+)?(?:(?P<label>" + label + r")(?:'s)?\s*,?\s+)?(?:(?:the|its)\s+)?(?P<series>" + heads +
+                             r")(?:\s+(?:of|at)\s+(?P<figure>" + _FIGURE + r"))?(?:\s+(?:in|for)\s+(?P<label2>" + label + r"))?" + verb, pre)
+        if not shape:
+            # the figure alone, or with its series after it: "$2.24B was ...", "$2.24B of capital spending was ..."
+            shape = re.fullmatch(r"(?:(?:at|the)\s+)?(?P<figure>" + _FIGURE + r")(?:\s+(?:of|in)\s+(?P<series>" + heads + r"))?"
+                                 r"(?P<label>(?!x)x)?(?P<label2>(?!x)x)?" + verb, pre)
+        if not shape or (shape.group("label") and shape.group("label2")):
+            return None
+        series, named, figure = shape.group("series"), shape.group("label") or shape.group("label2"), shape.group("figure")
+    if re.match(r"\W*(?:(?:shown|listed|here|above|below|in the table)\W*)?(?:in|for|during)\s+" + label + r"\b",
+                sent[m.end():].lower()):
+        return None                     # "the lowest of the five quarters in Q2": the row is named after the claim
+    keys = table["keys"]
+    row = None
+    full, bare = _rows_named(named or "", table)
+    if full:
+        key = next(iter(full))
+        row = keys.index(key) if len(full) == 1 and key in keys else None
+    elif bare:
+        same = [i for i, k in enumerate(keys) if k[0] == "q" and k[1] in bare]
+        if len(same) == 1:
+            row = same[0]
+        elif qkey in [keys[i] for i in same]:
+            row = keys.index(qkey)
+    elif named is None and figure is None and qkey in keys:
+        # no row named: the row the question asks about, unless the text just before points at another row
+        bfull, bbare = _rows_named(before, table)
+        if not (bfull - {qkey}) and not (bbare - ({qkey[1]} if qkey[0] == "q" else set())):
+            row = keys.index(qkey)
+    if figure is not None:
+        # the figure names the row: one cell only, in the named column (or in the whole table when none is named),
+        # and the same row as a label beside it. Two cells that read the same leave the sentence alone.
+        hits = _figure_rows(figure, table, series)
+        if len(hits) != 1 or (named is not None and row != hits[0][1]):
+            return None
+        series, row = hits[0]
+    if row is None:
+        return None
+    vals = table["cols"][series]["values"]
+    v = vals[row]
+    if any(i != row and abs(o - v) <= 0.01 * max(o, v) for i, o in enumerate(vals)):
+        return None                     # within rounding of another row: the rank is not safe to call
+    low = m.group("word").lower() in ("lowest", "smallest")
+    actual = 1 + sum(1 for o in vals if (o < v if low else o > v))
+    if actual == _ORDINAL[(m.group("ord") or "").lower() or None]:
+        return None
+    word = m.group("word").lower()
+    place = ("the " + _ORDINAL_SAID[actual] + word) if actual in _ORDINAL_SAID else "number {} counting from the {}".format(actual, word)
+    return "the {} gives {} {} as {} of its {} {}".format(table["what"], table["labels"][row], series, place, n,
+                                                          "rows" if table["what"] == "table" else "quarters")
+
+
+def _span_reason(sent: str, table: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why a direction over several quarters is wrong ("rose each quarter", "has fallen over the last four
+    quarters"), or None. Read against one column of the table in time order. Two claims only: every move went one
+    way, and the span ended above or below where it began. "With one dip" and the like are not read (a dip may be
+    one quarter or a run of them)."""
+    if not table or not table.get("time") or sent.rstrip().endswith("?"):
+        return None
+    clean = " ".join(re.sub(r"[*_`]", "", re.sub(r"^\s*(?:[-*+•]|\d{1,2}[.)])\s+", "", sent)).lower().split())
+    heads = "(?:" + "|".join(re.escape(h) for h in sorted(table["cols"], key=len, reverse=True)) + ")"
+    m = re.search(r"(?:^|[,;]\s+)(?:for\s+[a-z0-9.]{1,6},\s+)?(?:the\s+|its\s+)?(?P<series>" + heads + r")\s+(?:has\s+|have\s+|had\s+)?"
+                  r"(?:(?:steadily|consistently)\s+)?(?P<verb>" + "|".join(_SPAN_UP + _SPAN_DOWN) + r")\b(?P<tail>[^.;]*)", clean)
+    if not m or len(re.findall(heads, clean)) != 1:
+        return None
+    up = m.group("verb") in _SPAN_UP
+    col = table["cols"][m.group("series")]
+    seq = [col["values"][i] for i in table["time"]]
+    said = [col["said"][i] for i in table["time"]]
+    flat = lambda a, b: abs(b - a) <= 0.001 * max(a, b)
+    moves = [0 if flat(a, b) else (1 if b > a else -1) for a, b in zip(seq, seq[1:])]
+    whole = clean[m.start():]
+    run, window, every = _SPAN_RUN.search(whole), _SPAN_WINDOW.search(whole), _SPAN_EVERY.search(whole)
+    count = lambda g: _COUNT_WORD.get(g) or (int(g) if g.isdigit() else 0)
+    want = 1 if up else -1
+    if run:
+        if _SPAN_UNSURE.search(clean[:m.start("verb")]):
+            return None
+        need, best, cur = count(run.group("n") or run.group("n2")) - 1, 0, 0
+        for mv in moves:
+            cur = cur + 1 if mv == want else 0
+            best = max(best, cur)
+        # "three straight quarters" is read as two moves, the reading kindest to the sentence
+        if need < 1 or best >= need:
+            return None
+        return "the {}'s {} runs {} oldest to newest, with no {} quarters {} in a row".format(
+            table["what"], m.group("series"), ", ".join(said), run.group("n") or run.group("n2"), "up" if up else "down")
+    spans = [moves]
+    if window:
+        k = count(window.group("n"))
+        # "the last four quarters" is four figures (three moves) or four moves: wrong only if wrong both ways
+        spans = [moves[-(k - 1):] if 2 <= k <= len(seq) else None, moves[-k:] if 1 <= k <= len(moves) else None]
+        if all(s is None for s in spans):
+            return None
+        ends = [(seq[-k], seq[-1]) if 2 <= k <= len(seq) else None, (seq[-k - 1], seq[-1]) if 1 <= k <= len(moves) else None]
+    if every:
+        if _SPAN_PART.search(clean):
+            return None
+        if all(s is None or any(mv == -want for mv in s) for s in spans):
+            return "the {}'s {} runs {} oldest to newest, which is not {} every quarter".format(
+                table["what"], m.group("series"), ", ".join(said), "up" if up else "down")
+        return None
+    if not window or _SPAN_UNSURE.search(clean):
+        return None
+    for e in ends:
+        if e is None:
+            continue
+        a, b = e
+        if abs(b - a) <= 0.01 * max(a, b) or (b > a) == up:
+            return None
+    return "the {}'s {} runs {} oldest to newest, and ends {} where that span began".format(
+        table["what"], m.group("series"), ", ".join(said), "below" if up else "above")
+
+
+def _direction_reason(sent: str) -> Optional[str]:
+    """Why a direction is wrong ("fell from $2B to $3B"), or None. Only the two figures in the sentence are read."""
+    def value(text: str, at: int) -> Optional[float]:
+        figs = figures_in(text)
+        if len(figs) != 1 or figs[0]["kind"] != "money" or re.search(r"[-−]\s?$", sent[max(0, at - 2):at]):
+            return None
+        return figs[0]["values"][0]
+    pairs = []
+    for m in _FROM_TO.finditer(sent):
+        words = list(_DIR_WORD.finditer(sent[max(0, m.start() - 70):m.start()]))
+        if not words:
+            continue
+        w, window = words[-1], sent[max(0, m.start() - 70):m.start()]
+        if _DIR_BREAK.search(window[w.end():]) or _DIR_BREAK.search(window[max(0, w.start() - 16):w.start()]):
+            continue
+        pairs.append((w.group(0).lower(), value(m.group("a"), m.start("a")), value(m.group("b"), m.start("b")), m))
+    for m in _WAS_FROM.finditer(sent):
+        if _DIR_BREAK.search(sent[max(0, m.start("verb") - 16):m.start("verb")].replace("$", " ")):
+            continue
+        pairs.append((m.group("verb").lower(), value(m.group("a"), m.start("a")), value(m.group("b"), m.start("b")), m))
+    for verb, a, b, m in pairs:
+        if a is None or b is None or a <= 0 or b <= 0 or abs(a - b) <= 0.01 * max(a, b):
+            continue
+        if (verb in _DIR_UP) != (b > a):
+            return "it says {} but its own figures go from {} to {}".format(verb, m.group("a").strip(), m.group("b").strip())
+    return None
+
+
+def claim_reason(statement: str, before: str = "", table: Optional[Dict[str, Any]] = None,
+                 qkey: Optional[Tuple[Any, ...]] = None) -> Optional[str]:
+    """The first rank or direction in a statement that its own figures contradict, said plainly, or None."""
+    seen = before
+    for gap, sent in _sentence_spans(statement):
+        why = _rank_reason(sent, seen, table, qkey) or _direction_reason(sent) or _span_reason(sent, table)
+        if why:
+            return why
+        seen = seen + " " + sent
+    return None
+
+
+# ------------------------------------------------------------------------------------------ check talk (final audit)
+# Final audit run 2026-11-28, MSFT Financials, "How has Microsoft's operating margin moved over the last four
+# quarters?": the live answer carried the sentence `The numbers don't match "rose steadily".` The model wrote it in its
+# first draft, narrating its own check and quoting a wording it had decided against. Nothing was removed (`note` was
+# empty) and no rewrite ran, so no existing test looked at it. Two holes are closed: a draft that narrates its check
+# (`check_talk`), and a rewrite that echoes a removed statement, a reason or the instruction (`rewrite_echo`).
+_TALK_QUOTE = re.compile(r"[\"“]([^\"“”\n]{2,60})[\"”]")          # double quotes only: an apostrophe is not a quote
+_TALK_FAMILY = {
+    "up": r"rise|rises|rising|rose|risen|increase|increases|increased|increasing|grow|grows|growing|grew|grown|"
+          r"climb|climbs|climbed|climbing|improve|improves|improved|improving|widen|widens|widened|expand|expands|"
+          r"expanded|upward|higher",
+    "down": r"fall|falls|falling|fell|fallen|decline|declines|declined|declining|decrease|decreases|decreased|drop|"
+            r"drops|dropped|shrink|shrinks|shrank|shrunk|slide|slid|narrow|narrows|narrowed|contract|contracted|"
+            r"downward|lower",
+    "every": r"steadily|steady|consistently|consistent|each\s+quarter|every\s+quarter|quarter\s+after\s+quarter|"
+             r"straight|in\s+a\s+row",
+    "rank": r"lowest|highest|largest|smallest|biggest|best|worst|record",
+}
+_TALK_MISMATCH = re.compile(
+    r"\b(?:do(?:es)?n['’]t|do(?:es)?\s+not|did\s+not|didn['’]t|cannot|can['’]t|would\s+not|wouldn['’]t)\s+"
+    r"(?:quite\s+|really\s+)?(?:match|support|fit|bear\s+out|agree\s+with|square\s+with|justify|back\s+up)\b|"
+    r"\b(?:is|was|would\s+be)\s+(?:not\s+(?:quite\s+)?(?:accurate|right|correct)|inaccurate|wrong|incorrect|"
+    r"too\s+strong|misleading)\b|\bnot\s+[\"“]", _I)
+_TALK_ATTRIBUTED = re.compile(r"\b(?:said|says|say|told|calls?|called|describe[sd]?|according|management|company|"
+                              r"ceo|cfo|analysts?|guidance|headline|article|reports?|reported|filing|release|"
+                              r"transcript|you)\b", _I)
+_TALK_FAMILY_RE = {k: re.compile(r"\b(?:" + v + r")\b", _I) for k, v in _TALK_FAMILY.items()}
+_LIST_MARK = re.compile(r"^\s*(?:[-*+•]|\d{1,2}[.)])\s+")
+
+
+def _talk_norm(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[*_`]", "", str(s or ""))).strip().lower()
+
+
+def _talk_families(s: str) -> set:
+    return {k for k, rx in _TALK_FAMILY_RE.items() if rx.search(s or "")}
+
+
+def _is_check_talk(sent: str, question: str = "") -> bool:
+    """A sentence in which Milo reports on its own check of a wording: it says a quoted wording does not match, and
+    nothing in it, or in the reader's question, owns the quoted wording."""
+    s = sent.strip()
+    if s.endswith("?") or not _TALK_MISMATCH.search(s) or _TALK_ATTRIBUTED.search(s):
+        return False
+    qnorm, qfam = _talk_norm(question), _talk_families(question)
+    for m in _TALK_QUOTE.finditer(s):
+        q = m.group(1)
+        fam = _talk_families(q)
+        if re.search(r"\d", q) or not fam or _talk_norm(q) in qnorm or fam & qfam:
+            continue
+        return True
+    return False
+
+
+def check_talk(text: str, question: str = "") -> Tuple[str, int, List[str]]:
+    """(text without the sentences that narrate Milo's own check, how many went, those sentences). Tables, headings,
+    tags, fences and follow-ups are never read; a list item goes only when it is one such sentence. Text with
+    nothing to remove comes back as the same object."""
+    lead, units, trail = _units(text)
+    said: List[str] = []
+    drop = set()
+    for idx, u in enumerate(units):
+        if u["kind"] == "paragraph":
+            spans = _sentence_spans(u["text"])
+            keep = []
+            for gap, sent in spans:
+                if _is_check_talk(sent, question):
+                    said.append(sent)
+                else:
+                    keep.append((gap, sent))
+            if len(keep) != len(spans):
+                u["text"] = "".join((gap if i else "") + s for i, (gap, s) in enumerate(keep))
+                if not u["text"].strip():
+                    drop.add(idx)
+        elif u["kind"] == "list":
+            items = _list_items(u["text"])
+            keep = []
+            for it in items:
+                body = _LIST_MARK.sub("", it, count=1).strip()
+                one = _sentence_spans(body)
+                if len(one) == 1 and _is_check_talk(one[0][1], question):
+                    said.append(one[0][1])
+                else:
+                    keep.append(it)
+            if len(keep) != len(items):
+                u["text"] = "\n".join(keep)
+                if not u["text"].strip():
+                    drop.add(idx)
+    if not said:
+        return text, 0, []
+    units, first = _without(units, drop)
+    out = _assemble("" if first else lead, units, trail if units else "", collapse=True) if units else ""
+    return out, len(said), said
+
+
+def talk_note(n: int) -> str:
+    if n == 1:
+        return "Milo left out a sentence about its own checking that was not part of the answer."
+    return "Milo left out {} sentences about its own checking that were not part of the answer.".format(n)
+
+
+_REWRITE_TALK = re.compile(
+    r"\b(?:statements?\s+(?:that\s+(?:was|were)\s+)?(?:removed|taken\s+out)|(?:removed|taken\s+out)\s+(?:from|of)\s+"
+    r"(?:my|the|this)\s+(?:answer|draft|response)|(?:this|the|your)\s+instruction|as\s+instructed|"
+    r"my\s+(?:earlier|previous|first|original)\s+(?:answer|draft|response|version)|"
+    r"(?:rewritten|revised|corrected)\s+(?:answer|version|response)|here\s+is\s+the\s+rewrite)\b", _I)
+
+
+def rewrite_echo(rewritten: str, removed_items: List[Dict[str, str]], question: str = "") -> Optional[str]:
+    """Why a rewrite is unusable although it passed grounding and integrity, or None: it talks about the check, the
+    instruction, a removed statement's reason or a removed statement's own wording."""
+    if check_talk(rewritten, question)[1] > 0:
+        return "it talked about the check"
+    if _REWRITE_TALK.search(rewritten):
+        return "it mentioned the instruction"
+    body = _talk_norm(rewritten)
+    for it in removed_items:
+        words = _talk_norm(it.get("why") or "").split()
+        for i in range(len(words) - 5):
+            run = words[i:i + 6]
+            # a reason lists the column's figures in order and a clean rewrite may list the same figures, so a run
+            # of figures alone is not an echo: two of its words must be words
+            if sum(1 for w in run if not re.search(r"\d", w)) >= 2 and " ".join(run) in body:
+                return "it repeated a check's reason"
+    qnorm = _talk_norm(question)
+    for it in removed_items:
+        gone = _talk_norm(it.get("text") or "")
+        for m in _TALK_QUOTE.finditer(rewritten):
+            q = _talk_norm(m.group(1))
+            if len(q.split()) >= 2 and (re.search(r"\d", q) or _talk_families(q)) and q in gone and q not in qnorm:
+                return "it quoted a removed statement"
+    return None
+
+
+def ground(answer: str, context_text: str, tool_texts: List[Tuple[Dict[str, Any], str]], question: str = ""
+           ) -> Dict[str, Any]:
+    """{text, removed, removed_claims, removed_items, supported, supported_blocks, answered, cited, note}: the answer
+    with unsupported-figure statements taken out, and the source of each supported figure (`tool` and `label` for a
+    lookup, "page" for the page's own figures).
+
+    Block-aware (audit F04): a paragraph is read sentence by sentence, a list item by item, a table row by row; a
+    table's header and separator, a heading, a figure tag, a code fence and the follow-ups are never tested and never
+    dropped here. `removed` counts statements; `removed_items` is [{kind, text}] for the rewrite and the log, never
+    for the page; `supported` is the statements whose money figures are all backed.
+
+    Live retest 2026-11-28: a table that loses rows is followed by a sentence saying so, and one that loses every
+    row is replaced by a sentence (never a header alone, never rows alone). A statement whose rank or direction its
+    own figures contradict is removed too (`removed_claims` of `removed`; its item carries `why`). `supported_blocks`
+    is what the server's own answer is built from: kept statements that carry a figure, and each table whole.
+    `answered` is whether any kept statement carries a figure; `question` only helps find the row a rank is about."""
+    sources = [({"tool": "page", "label": "The page's figures"}, _evidence_numbers(context_text))]
+    sources += [({"tool": rec.get("tool") or "", "label": rec.get("label") or "", "source": rec.get("source")},
+                 _evidence_numbers(body)) for rec, body in tool_texts]
+    cited: List[Dict[str, Any]] = []
+    removed_items: List[Dict[str, str]] = []
+    supported: List[str] = []
+    blocks_kept: List[Dict[str, Any]] = []
+    claims = 0
+    lead, units, trail = _units(answer)
+    tables = [u for u in units if u["kind"] == "table"]
+    table = _rank_table(units, sources) if tables else _block_table(context_text, tool_texts)
+    qkey = question_row(question, table)
+    out: List[Dict[str, Any]] = []
+    heading = ""
+    for u in units:
+        kind, text = u["kind"], u["text"]
+        out.append(u)
+        if kind == "paragraph":
+            spans = _sentence_spans(text)
+            keep = []
+            seen = heading
+            for gap, sent in spans:
+                bad, money = _check_figures(sent, sources, cited)
+                why = None if bad else claim_reason(sent, seen, table, qkey)
+                seen = seen + " " + sent
+                if bad:
+                    removed_items.append({"kind": "sentence", "text": sent})
+                elif why:
+                    claims += 1
+                    removed_items.append({"kind": "sentence", "text": sent, "why": why})
+                else:
+                    keep.append((gap, sent))
+                    if money:
+                        supported.append(sent)
+                    if figures_in(sent):
+                        blocks_kept.append({"kind": "sentence", "text": sent})
+            if len(keep) != len(spans):
+                u["text"] = "".join((gap if i else "") + s for i, (gap, s) in enumerate(keep))
+        elif kind == "list":
+            items = _list_items(text)
+            keep = []
+            for it in items:
+                bad, money = _check_figures(it, sources, cited)
+                why = None if bad else claim_reason(re.sub(r"^\s*(?:[-*+•]|\d{1,2}[.)])\s+", "", it), heading, table, qkey)
+                if bad:
+                    removed_items.append({"kind": "list_item", "text": it.strip()})
+                elif why:
+                    claims += 1
+                    removed_items.append({"kind": "list_item", "text": it.strip(), "why": why})
+                else:
+                    keep.append(it)
+                    if money:
+                        supported.append(it.strip())
+                    if figures_in(it):
+                        blocks_kept.append({"kind": "list_item", "text": it.strip()})
+            if len(keep) != len(items):
+                u["text"] = "\n".join(keep)
+        elif kind == "table":
+            parts = _table_parts(text)
+            if not parts:
+                # pipe lines that are not a table: the limit answer says one was left out
+                blocks_kept.append({"kind": "table", "text": text, "cut": 0, "figured": False})
+                continue
+            head, sep, rows = parts
+            keep = []
+            figured = False
+            for r in rows:
+                bad, money = _check_figures(r, sources, cited)
+                if bad:
+                    removed_items.append({"kind": "table_row", "text": r.strip()})
+                else:
+                    keep.append(r)
+                    figured = figured or bool(figures_in(r))
+                    if money:
+                        supported.append(r.strip())
+            cut = len(rows) - len(keep)
+            if cut and not keep:
+                # every row went: the table goes as one, and a sentence stands where it was
+                out[-1] = {"kind": "paragraph", "text": TABLE_OUT, "sep": u["sep"]}
+            elif cut:
+                said = TABLE_ROW_OUT if cut == 1 else TABLE_ROWS_OUT.format(n=cut)
+                u["text"] = "\n".join([head, sep] + keep)
+                out.append({"kind": "paragraph", "text": said, "sep": u["sep"]})
+                u["sep"] = "\n\n"
+            if keep:
+                blocks_kept.append({"kind": "table", "text": "\n".join([head, sep] + keep), "cut": cut,
+                                    "figured": figured})
+        heading = text if kind == "heading" else ""
+    units = out
+    answered = any(b.get("figured", True) for b in blocks_kept)
+    if not removed_items:
+        return {"text": answer, "removed": 0, "removed_claims": 0, "removed_items": [], "supported": supported,
+                "supported_blocks": blocks_kept, "answered": answered, "cited": cited, "note": None}
+    units, first = _without(units, {i for i, u in enumerate(units) if u["kind"] in ("paragraph", "list")
+                                    and not u["text"].strip()})
+    n = len(removed_items)
+    return {"text": _assemble("" if first else lead, units, trail if units else "", collapse=True) if units else "",
+            "removed": n, "removed_claims": claims, "removed_items": removed_items,
+            "supported": supported, "supported_blocks": blocks_kept, "answered": answered, "cited": cited,
+            "note": ground_note(n - claims, "rewritten", claims)}
+
+
+def _dangling(units: List[Dict[str, Any]]) -> Dict[str, List[int]]:
+    """Indexes of lead-ins with nothing introduced, and of headings with nothing under them."""
+    intro, head = [], []
+    for i, u in enumerate(units):
+        nxt = next((v for v in units[i + 1:] if v["text"].strip() and v["kind"] not in ("followups",)), None)
+        txt = u["text"].strip()
+        if u["kind"] == "paragraph" and txt.endswith(":"):
+            if nxt is None or nxt["kind"] in ("heading", "paragraph"):
+                intro.append(i)
+        elif u["kind"] == "heading":
+            if nxt is None or nxt["kind"] == "heading":
+                head.append(i)
+    return {"dangling_intro": intro, "orphan_heading": head}
+
+
+def _empty_unit(u: Dict[str, Any]) -> bool:
+    if not u["text"].strip():
+        return True
+    if u["kind"] == "table":
+        parts = _table_parts(u["text"])
+        return parts is None or not parts[2]      # a valid table with no data rows, or pipe lines that are not a table
+    return False
+
+
+def _without(units: List[Dict[str, Any]], drop: Any) -> Tuple[List[Dict[str, Any]], bool]:
+    """`units` less the indexes in `drop`; a dropped block leaves the longer of the separators round it. The second
+    value says whether the first block went (the whitespace before the answer then goes with it)."""
+    kept: List[Dict[str, Any]] = []
+    gap = ""
+    for i, u in enumerate(units):
+        if i in drop:
+            if u["sep"].count("\n") > gap.count("\n"):
+                gap = u["sep"]
+            continue
+        if kept and gap and gap.count("\n") > kept[-1]["sep"].count("\n"):
+            kept[-1]["sep"] = gap
+        kept.append(u)
+        gap = ""
+    return kept, 0 in drop
+
+
+def repair(text: str) -> str:
+    """The structure of an answer put right after statements were taken out of it (audit F04): a table with no data
+    rows, a list with no items, a lead-in whose block is gone and a heading with nothing under it are dropped, and
+    the blank lines left behind collapsed. Text that needs none of this is returned unchanged."""
+    lead, units, trail = _units(text)
+    changed = False
+    while True:
+        drop = {i for i, u in enumerate(units) if _empty_unit(u)}
+        if not drop:
+            d = _dangling(units)
+            drop = set(d["dangling_intro"]) | set(d["orphan_heading"])
+        if not drop:
+            break
+        units, first = _without(units, drop)
+        if first:
+            lead = ""
+        changed = True
+    if not changed:
+        return text
+    return _assemble(lead, units, trail, collapse=True) if units else ""
+
+
+def _bare_number_columns(text: str) -> List[str]:
+    parts = _table_parts(text)
+    if not parts or not parts[2]:
+        return []
+    split = lambda ln: [c.strip() for c in ln.strip().strip("|").split("|")]
+    head, rows = split(parts[0]), [split(r) for r in parts[2]]
+    bad = []
+    for col in range(1, len(head)):
+        cells = [r[col] for r in rows if col < len(r) and r[col].strip()]
+        if not cells or not all(_BARE_NUM.match(c) for c in cells):
+            continue
+        if _UNIT_HEAD.search(head[col]):
+            continue
+        if all(re.fullmatch(r"\D*(?:19|20|21)\d\d\D*", c) for c in cells):     # a column of years
+            continue
+        bad.append(head[col])
+    return bad
+
+
+def integrity(text: str) -> List[str]:
+    """The problems that stop an answer reading whole (audit F04); empty when it does: `empty_table`,
+    `stray_table_line`, `dangling_intro`, `orphan_heading`, `unitless_table`, `empty`."""
+    lead, units, _ = _units(text)
+    problems: List[str] = []
+
+    def add(p: str) -> None:
+        if p not in problems:
+            problems.append(p)
+    prose = False
+    for u in units:
+        if u["kind"] == "table":
+            parts = _table_parts(u["text"])
+            if parts is None:
+                add("stray_table_line")
+            elif not parts[2]:
+                add("empty_table")
+            elif _bare_number_columns(u["text"]):
+                add("unitless_table")
+            if parts and parts[2]:
+                prose = True
+        elif u["kind"] in ("paragraph", "list") and u["text"].strip():
+            prose = True
+    d = _dangling(units)
+    if d["dangling_intro"]:
+        add("dangling_intro")
+    if d["orphan_heading"]:
+        add("orphan_heading")
+    if not prose:
+        add("empty")
+    return problems
+
+
+LIMIT_LEAD = ("Optic's data behind this answer does not carry some of the figures this question asks for, so Milo has "
+              "left them out instead of estimating them.")
+# Live retest 2026-11-28, run 1: the limit answer opened with LIMIT_LEAD and then listed fifteen supported figures
+# under it, the table's rows among them as bare comma lines with no header. LIMIT_LEAD is now the whole answer, and
+# only when nothing with a figure is left; with supported statements left the opener says what happened instead.
+LIMIT_PARTIAL_LEAD = ("Part of this answer did not hold up when Milo checked it against Optic's data, so only the "
+                      "statements the data supports are shown.")
+_LEFT_OUT = (TABLE_OUT, TABLE_BROKEN_OUT)
+
+
+def limit_answer(kept: Optional[List[Any]] = None) -> str:
+    """The server's own answer when the model's could not be made to read whole from supported figures. `kept` is
+    `ground()["supported_blocks"]`: {kind: sentence | list_item | table, text, cut}; a plain string is read as a
+    sentence. A table is shown whole (header, separator, rows) or not at all; a row with no table round it is never
+    shown. By construction it passes `integrity`."""
+    if isinstance(kept, (str, dict)):
+        kept = [kept]            # iterating a bare string would read it one letter at a time
+    out: List[str] = []
+    items: List[str] = []
+    shown = False
+
+    def flush() -> None:
+        if items:
+            out.append("\n".join(items))
+            del items[:]
+    for b in kept or []:
+        if not isinstance(b, dict):
+            b = {"kind": "sentence", "text": str(b)}
+        text = str(b.get("text") or "").strip()
+        if b.get("kind") == "table":
+            flush()
+            parts = _table_parts(text)
+            if parts and parts[2] and not _bare_number_columns(text):
+                out.append("\n".join(ln.strip() for ln in [parts[0], parts[1]] + parts[2]))
+                shown = shown or bool(b.get("figured", True))
+                if b.get("cut"):
+                    out.append(TABLE_ROW_OUT if b["cut"] == 1 else TABLE_ROWS_OUT.format(n=b["cut"]))
+            elif TABLE_BROKEN_OUT not in out:
+                out.append(TABLE_BROKEN_OUT)
+            continue
+        if _is_pipe(text) or _PIPE_SEP.match(text):
+            continue
+        text = re.sub(r"^(?:[-*+•]|\d{1,2}[.)])\s+", "", text).strip()
+        if text:
+            items.append("- " + text.replace("\n", " "))
+            shown = True
+    flush()
+    if not shown:
+        return LIMIT_LEAD
+    return LIMIT_PARTIAL_LEAD + "\n\n" + "\n\n".join(out)

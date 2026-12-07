@@ -17,6 +17,7 @@ which is the same answer for the same reason as the login form's.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import db, knowledge
@@ -613,17 +614,20 @@ def preferences(user_id: str) -> Dict[str, Any]:
     if not found:
         return dict(DEFAULT_PREFERENCES, updated_at=None)
     out = {k: found.get(k) or DEFAULT_PREFERENCES[k] for k in DEFAULT_PREFERENCES}
+    # Three levels since 2026-11-09 (app/knowledge.py THREE): a level stored before then reads as its three-level id
+    if out.get("knowledge_level"):
+        out["knowledge_level"] = knowledge.three(out["knowledge_level"])
     out["updated_at"] = found.get("updated_at")
     return out
 
 
 def set_preferences(user_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
     fields = {k: v for k, v in patch.items() if k in DEFAULT_PREFERENCES}
-    # a level is stored as one of the five ids (an old id is mapped), and an unknown one is
-    # dropped like an unknown landing view, never stored as something no page can read
+    # a level is stored as one of the three ids (2026-11-09: an old or five-level id is mapped), and an unknown one
+    # is dropped like an unknown landing view, never stored as something no page can read
     if "knowledge_level" in fields:
         if knowledge.known(fields["knowledge_level"]):
-            fields["knowledge_level"] = knowledge.normalise(fields["knowledge_level"])
+            fields["knowledge_level"] = knowledge.three(fields["knowledge_level"])
         else:
             fields.pop("knowledge_level")
     if "default_landing" in fields and fields["default_landing"] not in LANDING_VIEWS:
@@ -647,6 +651,84 @@ def set_preferences(user_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
     ])
     return preferences(user_id)
 
+
+
+# ------------------------------------------------------ round three preferences
+#
+# Four columns from migration 25, kept apart from DEFAULT_PREFERENCES because their values are structured (JSON) and
+# set_preferences cuts every value to 64 characters. Each is validated here, once, so the four workstreams that read
+# them (chart intervals, Milo's stance, the sign-up questions, the reader's alert digest) cannot store something no
+# page can read. Unknown or malformed values are dropped, never stored.
+
+# Milo has five personas in app/ai.py (the plan said four; the skeptic is the fifth), so five stances
+STANCES = ("neutral", "longterm", "stoic", "quant", "skeptic")
+_INTERVAL = re.compile(r"^[0-9]{1,3}(m|h|d|wk|mo)$")
+_QUIZ_OUTCOMES = ("accepted", "skipped", None)
+
+
+def _clean_intervals(value: Any) -> Optional[str]:
+    if not isinstance(value, list):
+        return None
+    seen: List[str] = []
+    for v in value[:8]:
+        if isinstance(v, str) and _INTERVAL.match(v) and v not in seen:
+            seen.append(v)
+    return json.dumps(seen)
+
+
+def _clean_quiz(value: Any) -> Optional[str]:
+    if not isinstance(value, dict):
+        return None
+    suggested = value.get("suggested")
+    if suggested is not None and not knowledge.known(suggested):
+        return None
+    outcome = value.get("outcome")
+    if outcome not in _QUIZ_OUTCOMES:
+        return None
+    clean = {"shown": bool(value.get("shown")),
+             "suggested": knowledge.three(suggested) if suggested else None,
+             "outcome": outcome,
+             "at": str(value.get("at") or db.utcnow())[:40]}
+    return json.dumps(clean, sort_keys=True)
+
+
+def round_three_preferences(user_id: str) -> Dict[str, Any]:
+    found = db.row("SELECT favourite_intervals, milo_stance, level_quiz, alert_email FROM user_preferences "
+                   "WHERE user_id = ?", (user_id,)) or {}
+    def _load(raw: Any, default: Any) -> Any:
+        try:
+            return json.loads(raw) if raw else default
+        except (TypeError, ValueError):
+            return default
+    return {"favourite_intervals": _load(found.get("favourite_intervals"), None),
+            "milo_stance": found.get("milo_stance") if found.get("milo_stance") in STANCES else None,
+            "level_quiz": _load(found.get("level_quiz"), None),
+            "alert_email": bool(found.get("alert_email"))}
+
+
+def set_round_three_preferences(user_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+    fields: Dict[str, Any] = {}
+    if "favourite_intervals" in patch:
+        v = _clean_intervals(patch["favourite_intervals"])
+        if v is not None:
+            fields["favourite_intervals"] = v
+    if "milo_stance" in patch and patch["milo_stance"] in STANCES:
+        fields["milo_stance"] = patch["milo_stance"]
+    if "level_quiz" in patch:
+        v = _clean_quiz(patch["level_quiz"])
+        if v is not None:
+            fields["level_quiz"] = v
+    if "alert_email" in patch and isinstance(patch["alert_email"], bool):
+        fields["alert_email"] = 1 if patch["alert_email"] else 0
+    if fields:
+        sets = ", ".join("{} = ?".format(k) for k in fields)      # keys are literals above
+        db.execute_many([
+            ("INSERT INTO user_preferences (user_id,updated_at) VALUES (?,?) "
+             "ON CONFLICT(user_id) DO NOTHING", (user_id, db.utcnow())),
+            ("UPDATE user_preferences SET {}, updated_at = ? WHERE user_id = ?".format(sets),
+             list(fields.values()) + [db.utcnow(), user_id]),
+        ])
+    return round_three_preferences(user_id)
 
 # ----------------------------------------------------------- subscription
 #
@@ -706,13 +788,21 @@ def subscription(user_id: str) -> Dict[str, Any]:
     if plan not in PLANS or status not in ENTITLED_STATUSES:
         plan = "free"
     limits = PLANS[plan]
+    cancel_at = (found or {}).get("cancel_at")
+    period_end = (found or {}).get("current_period_end")
+    at_period_end = bool((found or {}).get("cancel_at_period_end"))
+    # when it ends: the date Stripe scheduled, else the period end when it was set to stop there
+    ends_on = cancel_at or (period_end if at_period_end else None)
     return {
         "plan": plan,
         "label": limits["label"],
         "status": status,
         "provider": (found or {}).get("provider"),
         "current_period_end": (found or {}).get("current_period_end"),
-        "cancel_at_period_end": bool((found or {}).get("cancel_at_period_end")),
+        "cancel_at_period_end": at_period_end,
+        "cancel_at": cancel_at,
+        "ends_on": ends_on,
+        "cancels": bool(ends_on) and plan != "free",
         "limits": {k: v for k, v in limits.items() if k != "label"},
     }
 

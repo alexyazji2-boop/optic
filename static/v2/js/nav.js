@@ -12,7 +12,6 @@ import { CLASSIC } from './core/classic.js';
 // classic app at the same address, so every section stays reachable while the
 // migration runs. docs/frontend-v2/COVERAGE.md tracks the same list.
 
-export const SECTIONS = { home: 'Research', security: 'Research', analyse: 'Research', market: 'Research', discover: 'Research', portfolio: 'Tracking', brokerage: 'Tracking', follow: 'Tracking', reports: 'Owner' };
 
 export const GROUPS = [
   { id: 'home', label: 'Home', icon: 'home', pages: [{ view: 'home', label: 'Home', slug: '', v2: true }] },
@@ -24,12 +23,16 @@ export const GROUPS = [
     { view: 'earnings', label: 'Earnings', slug: 'earnings', v2: true },
     { view: 'financials', label: 'Financials', slug: 'financials', v2: true },
     { view: 'news', label: 'News', slug: 'news', v2: true },
+    // the company grid (Home's panels on this company, Pass 2's #/SYM/workspace) as its own tab (round three, 2026-11-23)
+    { view: 'stockgrid', label: 'Panels', slug: 'workspace', v2: true },
   ] },
   { id: 'analyse', label: 'Compare', icon: 'compare', pages: [{ view: 'compare', label: 'Compare', slug: 'compare', v2: true }] },
   { id: 'market', label: 'Markets', icon: 'markets', pages: [
     { view: 'brief', label: 'Read', slug: 'read', v2: true },
     { view: 'market', label: 'Macro', slug: 'macro', v2: true },
     { view: 'indices', label: 'Indices', slug: 'indices', v2: true },
+    // round three: the session clock, the economic releases and the earnings week in one place (pages/calendar.js)
+    { view: 'calendar', label: 'Calendar', slug: 'calendar', v2: true },
   ] },
   { id: 'discover', label: 'Discover', icon: 'discover', pages: [
     { view: 'explore', label: 'Explore', slug: 'explore', v2: true },
@@ -37,12 +40,18 @@ export const GROUPS = [
     { view: 'insiders', label: 'Insiders', slug: 'insiders', v2: true },
     { view: 'analysts', label: 'Analysts', slug: 'analysts', v2: true },
   ] },
-  { id: 'portfolio', label: 'Positions', icon: 'positions', pages: [
-    { view: 'tracker', label: 'Optic Portfolio', slug: 'portfolio', v2: true },
+  // Portfolio with one meaning (round three): #/portfolio is the reader's own books, a linked brokerage first and the
+  // Paper Desk second, with Optic's model books last and named as Optic's (pages/portfolio.js). The model books keep
+  // their own page at #/models; OPTIC_SEPARATE_ALERTS_AND_MODELS=on opens them at #/portfolio again (core/investorpages.js).
+  { id: 'portfolio', label: 'Portfolio', icon: 'positions', pages: [
+    { view: 'portfolio', label: 'Your books', slug: 'portfolio', v2: true },
     { view: 'paper', label: 'Paper Desk', slug: 'paper', v2: true },
+    { view: 'tracker', label: 'Optic’s model portfolios', slug: 'models', v2: true },
     { view: 'roth', label: 'Retirement', slug: 'retirement', v2: true },
   ] },
   { id: 'brokerage', label: 'Brokerage', icon: 'brokerage', feature: 'brokerage', pages: [{ view: 'brokerage', label: 'Brokerage', slug: 'brokerage', v2: true }] },
+  // Watchlists and alerts in one place (round three): one page, Watchlist, with two views, the lists (each name's
+  // alerts of all three kinds beside it) and Alerts (all three kinds gathered); #/alerts lands on the second view
   { id: 'follow', label: 'Watchlist', icon: 'watchlist', pages: [
     { view: 'watchlist', label: 'Watchlist', slug: 'watchlist', v2: true },
     { view: 'alerts', label: 'Alerts', slug: 'alerts', v2: true },
@@ -52,19 +61,25 @@ export const GROUPS = [
     { view: 'usage', label: 'Claude usage', slug: 'usage', v2: true },
     { view: 'accounts', label: 'Accounts', slug: 'accounts', v2: true },
     { view: 'metrics', label: 'Metrics', slug: 'metrics', v2: true },
+    // what people open, which level they use and the three signals by week (round three); counts only
+    { view: 'ownerreport', label: 'Owner report', slug: 'owner-report', v2: true },
   ] },
 ];
 
 export const SETTINGS = { view: 'settings', label: 'Settings', slug: 'settings', icon: 'settings', v2: true };
 
-// The phone bar, in the owner's order (2026-10-19): "Home · Markets · Watchlist · Dossier · More, with
-// Discover accessible through More and search". The names are unchanged; Discover moves into More, which
-// lists every destination the bar does not.
+// The phone bar takes the rail's names and sections (the owner's layout of 2026-11-09, below): Home, Research,
+// Markets, Discover, Portfolio and Lists, each opening what the rail's entry opens, and More holding the rest (the
+// Research and Lists entries by name, Compare, Brokerage, Alerts, Reports, Settings). It kept the names of
+// 2026-10-19 (Home, Markets, Watchlist, Dossier, More) through Pass 1's first round, so a phone said Dossier where
+// the rail said Research (gauntlet L3, 2026-11-10; the operator's decision to change it in this pass).
 export const MOBILE_TABS = [
   { label: 'Home', group: 'home', icon: 'home' },
+  { label: 'Research', group: 'security', icon: 'research' },
   { label: 'Markets', group: 'market', icon: 'markets' },
-  { label: 'Watchlist', group: 'follow', icon: 'watchlist' },
-  { label: 'Dossier', group: 'security', icon: 'dossier' },
+  { label: 'Discover', group: 'discover', icon: 'discover' },
+  { label: 'Portfolio', group: 'portfolio', icon: 'positions' },
+  { label: 'Lists', lists: true, icon: 'star' },
   { label: 'More', more: true, icon: 'more' },
 ];
 
@@ -87,4 +102,42 @@ export function hrefFor(view, symbol) {
 
 export function visibleGroups({ admin, brokerage }) {
   return GROUPS.filter((g) => (!g.owner || admin) && (!g.feature || (g.feature === 'brokerage' && brokerage)));
+}
+
+// The rail of the owner's layout of 2026-11-09 (his home screen, item for item): Home; Research with Company
+// Overview, Financials & Valuation, Charts & Technicals, Options & Derivatives and Filings & Ownership; Markets;
+// Discover; Portfolio; and Lists with Watchlist, Ideas and Research. Built over today's routes, so every address
+// above still works and the page tabs (GROUPS) are unchanged. What each entry opens:
+//   Company Overview, Financials & Valuation, Charts & Technicals, Options & Derivatives: the company's Overview,
+//     Financials, Chart and Options tabs (the company open on this visit; with none, the company search)
+//   Filings & Ownership: Insiders, filtered to the company (#/insiders?symbol=), the filings of its insiders
+//   Markets, Discover, Portfolio: those groups, at the page last open in each
+//   Ideas: Scan, the named screens; Research (under Lists): saved research
+// Destinations his rail does not name (Compare, Brokerage, Alerts, the owner's Reports, Settings) stay one press away
+// under More at the rail's foot, so nothing that was reachable is lost.
+export const RESEARCH = [
+  { label: 'Company Overview', view: 'overview', icon: 'grid' },
+  { label: 'Financials & Valuation', view: 'financials', icon: 'layers' },
+  // round three (2026-11-23): these two open their trading layouts on Home's panel grid (pages/workspace.js TRADING),
+  // on the company open on this visit; the Chart and Options tabs stay one press away on the company's tabs
+  { label: 'Charts & Technicals', view: 'chart', preset: 'technicals', icon: 'research' },
+  { label: 'Options & Derivatives', view: 'swing', preset: 'derivatives', icon: 'optionsCurve' },
+  { label: 'Filings & Ownership', view: 'insiders', icon: 'filing', filter: true },
+];
+export const LISTS = [
+  { label: 'Watchlist', href: '#/watchlist', views: ['watchlist'], icon: 'star' },
+  { label: 'Ideas', href: '#/scan', views: ['scan'], icon: 'bulb' },
+  { label: 'Research', href: '#/research', views: ['saved'], icon: 'folder' },
+];
+export const RAIL_MORE = [
+  { label: 'Compare', group: 'analyse', icon: 'compare' },
+  { label: 'Brokerage', group: 'brokerage', icon: 'brokerage' },
+  { label: 'Alerts', view: 'alerts', icon: 'bell' },
+  { label: 'Reports', group: 'reports', icon: 'reports' },
+];
+/** Where a Research entry goes for this symbol (or the company search when none is open). */
+export function researchHref(entry, symbol) {
+  if (entry.preset) return `#/?preset=${entry.preset}${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ''}`;
+  if (entry.filter) return symbol ? `#/insiders?symbol=${encodeURIComponent(symbol)}` : '#/insiders';
+  return symbol ? hrefFor(entry.view, symbol) : '#/dossier';
 }

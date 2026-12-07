@@ -13,7 +13,8 @@ SLUG_VIEW.instrument = 'instrument';
 SLUG_VIEW.workspace = 'home';   // the workspace is Home (owner, 2026-10-18); old #/workspace links land there
 SLUG_VIEW.dossier = 'dossierstart';   // Dossier with no company open (pages/dossierstart.js)
 SLUG_VIEW.earnings = 'earningsweek';   // the classic app's #/earnings, the week's reports (a ticker's own Earnings tab is #/SYM/earnings)
-SLUG_VIEW.research = 'saved';   // Saved research (Classic parity B4d): the account sheet, the palette and Milo link here
+SLUG_VIEW.research = 'saved';
+SLUG_VIEW.welcome = 'welcome';   // the optional sign-up questions that suggest a level (round three, pages/levelquiz.js)   // Saved research (Classic parity B4d): the account sheet, the palette and Milo link here
 const TAB_VIEW = {};
 GROUPS.find((g) => g.id === 'security').pages.forEach((p) => { TAB_VIEW[p.slug || ''] = p.view; });
 const BROKERAGE_SECTIONS = ['overview', 'holdings', 'performance', 'events', 'connections'];
@@ -41,6 +42,8 @@ export function parse(hash = location.hash) {
   const tab = (parts[1] || '').toLowerCase();
   // the printable research sheet: reached from the Dossier's menu, not a tab of its own (roadmap stage 4)
   if (tab === 'sheet') return { view: 'sheet', symbol, params };
+  // Home's grid of panels for one company (Pass 2): reached from the stock page's menu, not a tab of its own
+  if (tab === 'workspace') return { view: 'stockgrid', symbol, params };
   // Investigate this company (Handoff 10): a checklist reached from the Dossier's menu and the Overview, not a tab
   if (tab === 'investigate') return { view: 'investigate', symbol, params };
   return { view: TAB_VIEW[tab] || 'overview', symbol, params };

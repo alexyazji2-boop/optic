@@ -27,7 +27,12 @@ PRICE = "price_optic_pro_test"
 
 
 @pytest.fixture(autouse=True)
-def env(accounts, monkeypatch):
+def env(accounts, monkeypatch, tmp_path):
+    # Round three refuses Checkout while the terms are the placeholder (app/legal_text.py, its own tests in
+    # tests/test_pass3_legal.py); these tests are about Checkout's mechanics, so they run with final-text fixtures
+    for doc in ("terms", "privacy"):
+        (tmp_path / (doc + ".md")).write_text("# Fixture {}\n\nFixture text, not legal text.\n".format(doc))
+    monkeypatch.setenv("LEGAL_TEXT_DIR", str(tmp_path))
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_abc")
     monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", WHSEC)
     monkeypatch.setenv("STRIPE_PRICE_ID", PRICE)
@@ -244,7 +249,9 @@ def test_account_deletion_stops_if_stripe_will_not_cancel(monkeypatch):
 def test_status_reports_price_label_and_plan():
     c, _ = reader()
     st = c.get("/api/billing/status").json()
-    assert st["available"] and st["mode"] == "test" and st["price_label"] == "$20 a month"
+    # no BILLING_PRICE_LABEL and Stripe not reachable from the suite: the button names no price rather than the
+    # "$20 a month" it defaulted to before Pass 2 (tests/test_pass2_billing.py reads the price from Stripe)
+    assert st["available"] and st["mode"] == "test" and st["price_label"] is None
     assert st["subscription"]["plan"] == "free"
 
 
