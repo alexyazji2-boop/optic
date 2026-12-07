@@ -343,10 +343,17 @@ def from_filing_list(rows: Sequence[Dict[str, Any]], cik: Optional[str] = None) 
 
 # ------------------------------------------------------------------------------------------------ one period
 def _match(items: Sequence[Dict[str, Any]], end: date) -> Optional[Dict[str, Any]]:
+    """The filed period a provider's date stands for: one that ends within ten days of it, or, when the provider's date
+    is a month end (as Yahoo's always are), one that ends in that same month. Costco's quarters end on the Sunday
+    nearest a 12-week mark, May 10, 2026 for its third, 21 days before the feed's "2026-05-31": ten days could not
+    reach it, the quarter then showed the feed's date, and Milo had no filing date to give for it. Quarters are 12
+    weeks or more apart, so one month holds at most one of them."""
     best = None
+    month_end = (end + timedelta(days=1)).day == 1
     for x in items:
-        gap = abs((_date(x["end"]) - end).days)
-        if gap <= MATCH_DAYS and (best is None or gap < best[0]):
+        xe = _date(x["end"])
+        gap = abs((xe - end).days)
+        if (gap <= MATCH_DAYS or (month_end and (xe.year, xe.month) == (end.year, end.month))) and (best is None or gap < best[0]):
             best = (gap, x)
     return best[1] if best else None
 
@@ -492,6 +499,33 @@ def for_report(cal: Optional[Dict[str, Any]], report_date: Any) -> Optional[Dict
     return nxt if nxt and 5 <= (r - _date(nxt["end"])).days <= 120 else None
 
 
+def quarter_gaps(cal: Optional[Dict[str, Any]], ends: Iterable[Any]) -> List[Dict[str, Any]]:
+    """The fiscal quarters that fall between two columns of a provider's statements and have no column of their own
+    (round three close, 2026-12-02: JPMorgan's income statement came from Yahoo Finance with Sep 30, 2025 and then
+    Mar 31, 2025, and no Jun 30, 2025 column, so View data showed five quarters with a hole). Each is
+    {end, label, after, before, text}; the name and date are the filing's where one reports the quarter, else the
+    date the quarter would end on, said as approximate. A quarter is 91 to 98 days, so two columns more than 125 days
+    apart have at least one quarter between them."""
+    ds = sorted({d for d in (_date(e) for e in ends) if d})
+    out: List[Dict[str, Any]] = []
+    for a, b in zip(ds, ds[1:]):
+        n = round((b - a).days / 91.0) - 1
+        if (b - a).days <= 125 or n < 1:
+            continue
+        for k in range(1, n + 1):
+            exp = _add_months(a, 3 * k)
+            d = describe(cal, exp.isoformat(), "quarter")
+            filed = d.get("available") and d.get("dated_by") == "filing" and not d.get("projected")
+            what = ("{} (to {})".format(d["short"], words(d["end"])) if filed and d.get("short")
+                    else "the quarter to {}".format(words(d["end"])) if filed
+                    else "the quarter to about {}".format(words(exp.isoformat())))
+            out.append({"end": d["end"] if filed else exp.isoformat(), "label": d.get("short") if filed else None,
+                        "after": a.isoformat(), "before": b.isoformat(),
+                        "text": ("The statements Optic reads have no column for {}: they go from {} to {} with nothing "
+                                 "between, so that quarter is not shown.".format(what, words(b.isoformat()), words(a.isoformat())))})
+    return out
+
+
 def for_statements(cal: Optional[Dict[str, Any]], fin: Optional[Dict[str, Any]], provider: str = "Yahoo Finance"
                    ) -> Dict[str, Any]:
     """The period of every column of the provider's statements (app/analytics/fundamentals.py analyse_financials),
@@ -501,6 +535,7 @@ def for_statements(cal: Optional[Dict[str, Any]], fin: Optional[Dict[str, Any]],
            "quarterly": [describe(cal, p, "quarter", provider=provider) for p in fin.get("quarterly_periods") or []],
            "basis": (cal or {}).get("basis"),
            "dated_by": "filings" if (cal or {}).get("available") else "provider"}
+    out["gaps"] = {"quarterly": [g["text"] for g in quarter_gaps(cal, fin.get("quarterly_periods") or [])]}
     return out
 
 

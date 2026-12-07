@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import bisect
 import contextvars
 from concurrent.futures import ThreadPoolExecutor
@@ -3903,9 +3904,9 @@ async def tracker_state(
 async def tracker_mark(request: Request) -> Dict[str, Any]:
     """Refresh marks on open positions without looking for new entries.
 
-    Open to everyone, at most every two minutes for anyone but the owner. See
-    PUBLIC_MARK_EVERY_S."""
-    if not _is_operator(request):
+    Signed-in accounts only, at most every two minutes for anyone but the
+    owner or the write token. See PUBLIC_MARK_EVERY_S."""
+    if not _signed_in_or_operator(request):
         last = _PUBLIC_LAST.get("mark")
         since = (time.time() - last) if last else None
         wait = _wait_left(since, PUBLIC_MARK_EVERY_S)
@@ -3971,10 +3972,10 @@ async def tracker_scan(request: Request,
     that long means a proxy timeout decides whether the scan is recorded, so the
     work runs as a task and the tab polls /api/tracker for progress instead.
 
-    Open to everyone, at most every half hour for anyone but the owner. See
-    PUBLIC_TRACKER_SCAN_EVERY_S.
+    Signed-in accounts only, at most every half hour for anyone but the owner
+    or the write token. See PUBLIC_TRACKER_SCAN_EVERY_S.
     """
-    operator = _is_operator(request)
+    operator = _signed_in_or_operator(request)
     tickers = None
     # A list of the caller's own is the owner's: anyone else scans the book's
     # universe, so a visitor cannot put names of their choosing into the record.
@@ -5254,7 +5255,15 @@ async def weekly_update(request: Request, force: bool = False, cached: bool = Fa
     not write it again; `force` is the one way to replace it, and it is the
     operator's alone. Reading stays open to everyone, the week's first write
     included, because that write is a reader's plain load.
+
+    Since 2026-12-02 that plain load is a signed-in reader's. A signed-out
+    visitor reads what is kept with `cached=true`, which never writes (the page
+    asks that way), and is refused 401 on a plain load, which can start the
+    week's write. `force` keeps its own refusal below.
     """
+    if not cached and not force:
+        _signed_in_or_operator(request)
+
     def build() -> Dict[str, Any]:
         # On a copy that cannot write it, the live site's, which is the same
         # update every reader gets. `force` only skips this copy's cache: it is
@@ -5270,7 +5279,9 @@ async def weekly_update(request: Request, force: bool = False, cached: bool = Fa
             return {"available": False, "week_key": key, "not_written": True,
                     "reason": "This week's update has not been written yet."}
         if live_mirror.active():
-            got = live_mirror.fetch("/api/weekly", fresh=force)
+            # `cached=true`: the live site now refuses a signed-out plain load (2026-12-02), and a copy
+            # reads what it has kept, which is all this ever asked of it.
+            got = live_mirror.fetch("/api/weekly", {"cached": "true"}, fresh=force)
             if got is not None:
                 return got
             # Unreachable, and this copy cannot write one either: say both,
@@ -5484,11 +5495,11 @@ async def catalyst_refresh(request: Request,
     wait on it: the catalyst loop below scans on a schedule whether or not
     anyone presses this.
 
-    Open to everyone, one at a time, and for anyone but the owner spaced from
-    the library's last scan and over the default window. See
-    public_catalyst_every_s.
+    Signed-in accounts only, one at a time, and for anyone but the owner or
+    the write token spaced from the library's last scan and over the default
+    window. See public_catalyst_every_s.
     """
-    operator = _is_operator(request)
+    operator = _signed_in_or_operator(request)
     # A copy showing the live library has nothing to scan with, and its own
     # store is not what the page shows. The button is not drawn in that case;
     # this is for a page that was open before the key stopped working.
@@ -7874,7 +7885,9 @@ async def _with_cash_flow(history: List[Dict[str, Any]], context: Optional[Dict[
         return context
     try:
         block = await asyncio.wait_for(
-            _run(milo_data.cash_flow, YF_PROVIDER.financials, PROVIDER.quote, ticker), timeout=CASH_FLOW_SECONDS)
+            _run(lambda: milo_data.cash_flow(YF_PROVIDER.financials, PROVIDER.quote, ticker,
+                                             calendar=milo_data.calendar_via(YF_PROVIDER))),
+            timeout=CASH_FLOW_SECONDS)
     except Exception as exc:                                    # noqa: BLE001 - the answer goes out without it
         logging.getLogger("uvicorn.error").warning("milo cash flow block skipped: %s", exc)
         return context
@@ -8173,6 +8186,38 @@ def _is_operator(request: Request) -> bool:
         return True
     except HTTPException:
         return False
+
+
+def _signed_in_or_operator(request: Request) -> bool:
+    """The sign-in guard of the four addresses that start work (a scan, a price refresh, the catalyst scan, the
+    weekly update's plain write), added 2026-12-02 at the owner's request after the audit of 2026-11-27.
+
+    A signed-out visitor is refused with 401 and the same sentence as every other signed-in address
+    (`require_user`). Who passes: a signed-in account (a reader, under the cooldowns below), the owner's session,
+    or the write token in `X-Optic-Token` (the operator's machine caller, with no session). The answer is whether
+    the caller is the operator, so the caller can lift its cooldown for them as it did before.
+
+    A reader's session authorises a state change here, so it is paired with `csrf_guard` as the owner's is in
+    `_write_guard`. The token branch needs no second lock: a header another site cannot send is its own proof."""
+    if WRITE_TOKEN:
+        operator = _is_operator(request)
+    else:
+        # `_write_guard` ends a local copy with no token in "the historical behaviour": it lets everyone through.
+        # That is right for a laptop's ledger and wrong here, where the question is who is signed in, so with no
+        # token only the owner's own session is the operator (the same session test the guard makes first).
+        operator = False
+        if auth_admin.configured():
+            try:
+                operator = bool(auth_deps.is_admin(request))
+                if operator:
+                    auth_deps.csrf_guard(request)
+            except (sqlite3.Error, OSError):
+                operator = False
+    if operator:
+        return True
+    auth_deps.require_user(request)
+    auth_deps.csrf_guard(request)
+    return False
 
 
 # The scans a reader can start, and how far apart.
@@ -8840,6 +8885,14 @@ def _tool_fundamentals(ticker: str) -> Dict[str, Any]:
     if isinstance(holding, dict) and holding.get("error") and not holding.get("price"):
         # no price history: said as not found, not as an "ok" result around an error (post-demo Phase 08)
         return {"status": "not_found", "error": "Optic's long-term model has nothing for {}: {}.".format(ticker, holding["error"])}
+    # the statements' columns are the feed's month ends: Milo gets the filings' dates for them (F04, 2026-11-30)
+    try:
+        cal = milo_data.calendar_via(YF_PROVIDER)(ticker)
+    except Exception:                                               # noqa: BLE001 - no filings: no dates
+        cal = None
+    if isinstance(holding, dict) and isinstance(holding.get("revenue_multiple"), dict):
+        holding = dict(holding, revenue_multiple=copy.deepcopy(holding["revenue_multiple"]))   # the page's copy keeps its keys
+        milo_data.source_dated_fundamentals({"holding": holding}, cal)
     return milo_tools.with_figures(milo_tools.compact_generic(
         "Optic's long-term model (Yahoo Finance prices and statements, SEC filings)",
         {"holding": holding, "close_defence": defence_mod.for_longterm(holding)},
@@ -8867,6 +8920,11 @@ def _tool_valuation(ticker: str) -> Dict[str, Any]:
 def _tool_earnings(ticker: str) -> Dict[str, Any]:
     quote = PROVIDER.quote(ticker)
     out = earnings_mod.analyse(PROVIDER, YF_PROVIDER, ticker, quote, rate=_rate())
+    try:
+        cal = milo_data.calendar_via(YF_PROVIDER)(ticker)
+    except Exception:                                               # noqa: BLE001 - no filings: no dates
+        cal = None
+    out = milo_data.source_dated_earnings(copy.deepcopy(out), cal)   # a copy: the page's cached panel keeps its keys
     return milo_tools.compact_generic(
         "Optic's earnings panel (Yahoo Finance estimates and history, the delayed option chain)", out,
         datetime.now(timezone.utc).isoformat())

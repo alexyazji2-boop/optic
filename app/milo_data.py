@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Calendar span of each window, as yfinance names its periods.
 PERIODS = {"1m": "1mo", "3m": "3mo", "6m": "6mo", "1y": "1y", "2y": "2y", "5y": "5y", "ytd": "ytd"}
@@ -224,9 +224,18 @@ CASH_SOURCE = ("The company's cash flow statements as Yahoo Finance carries them
 CASH_FIELDS = ("Every money field is a whole amount in `currency`, not thousands or millions. Each quarter is one "
                "fiscal quarter alone, three months, not the year to date. capital_expenditure is negative (cash out); "
                "capital_spending is the same amount as a positive number. free_cash_flow is operating_cash_flow plus "
-               "capital_expenditure and is not a GAAP line. A null field is unavailable for that period: say so, "
-               "never work it out.")
+               "capital_expenditure and is not a GAAP line; it is shown only where both are present, or where the data source "
+               "gives it itself (`free_cash_flow_source_own`, which you say is the source's own, not worked out by Optic). A null field is unavailable for that period: say so, "
+               "never work it out. period_end is the last day of that period as the company's own SEC filing gives it, the date the "
+               "Financials page shows under View data (a 52 or 53 week filer's quarter ends on a Saturday, not on "
+               "a month end); write that date, never a calendar month end or quarter end. Where period_end is null "
+               "no filing gives the date: name the period without a date.")
 _CASH_LINES = ("operating_cash_flow", "capital_expenditure", "free_cash_flow")
+NO_CAPEX_NOTE = ("Free cash flow is unavailable for this quarter: the data has no capital expenditure for it, and its "
+                 "own free cash flow only repeats operating cash flow, as if the missing line were zero. Optic does not "
+                 "show a figure worked out from an input that is not there.")
+OWN_FCF_NOTE = ("The data source gives this free cash flow itself; the capital expenditure behind it is not in the data, "
+                "so Optic has not worked it out and cannot check it.")
 
 
 def _is_number(v: Any) -> bool:
@@ -237,6 +246,75 @@ def _cash_at(lines: Any, i: int) -> Any:
     seq = lines or []
     v = seq[i] if i < len(seq) else None
     return float(v) if _is_number(v) else None
+
+
+def source_period(calendar: Optional[Dict[str, Any]], provider_end: Any, kind: str) -> Tuple[Optional[str], Optional[str]]:
+    """(end, name) of a statement column as the company's own filings give it, the date the Financials page shows
+    under View data (app/figures/periods.py describe, the same call that page's period descriptions are made with).
+
+    Yahoo Finance dates every statement column to the last day of its month: Apple's quarter to Sep 27, 2025 is
+    "2025-09-30". Milo wrote that date as the period end (the customer's retest of 2026-11-30, F04: all five dates
+    differed from View data). Only a period a filing reports has a source date; (None, None) otherwise, and the
+    caller then states the period without a date. A projected period (one not yet filed) has none either."""
+    if not calendar or not calendar.get("available"):
+        return None, None
+    from .figures import periods as periods_mod
+    d = periods_mod.describe(calendar, provider_end, kind)
+    if d.get("available") and d.get("dated_by") == "filing" and not d.get("projected") and d.get("end"):
+        return str(d["end"])[:10], d.get("short")
+    return None, None
+
+
+def calendar_via(yf_provider: Any) -> Callable[[str], Optional[Dict[str, Any]]]:
+    """The company's fiscal calendar from its SEC filings, reached through the data provider as every outside source
+    is (a stub provider has no `sec_filings` and so reads none). A calendar that could not be read is None."""
+    def read(ticker: str) -> Optional[Dict[str, Any]]:
+        from .figures import compute as figures_mod
+        from .figures import periods as periods_mod
+        fl, _cik, _why = figures_mod.load_via(yf_provider, ticker)
+        return periods_mod.calendar(fl) if fl is not None else None
+    return read
+
+
+NO_DATE_NOTE = ("No SEC filing Optic has read gives this period's end date, so none is stated; name the period "
+                "without a date.")
+
+def _redate(row: Dict[str, Any], provider_end: Any, kind: str, calendar: Optional[Dict[str, Any]]) -> None:
+    end, name = source_period(calendar, provider_end, kind)
+    row["period"] = end
+    if name:
+        row["fiscal"] = name
+    if end is None:
+        row["period_end_note"] = NO_DATE_NOTE
+
+
+def source_dated_earnings(out: Dict[str, Any], calendar: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The earnings panel's growth rows for Milo: each row's `period` is the feed's month end (a page matches its
+    columns by it); for Milo it is the filing's date, or null with a note where no filing gives one (F04, 2026-11-30)."""
+    growth = (out or {}).get("growth") if isinstance(out, dict) else None
+    for key, kind in (("quarterly", "quarter"), ("annual", "annual")):
+        for r in (growth or {}).get(key) or []:
+            if isinstance(r, dict):
+                _redate(r, r.get("period"), kind, calendar)
+                r.pop("period_info", None)
+    return out
+
+
+def source_dated_fundamentals(out: Dict[str, Any], calendar: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The long-term model's revenue by fiscal year and by quarter (`holding.revenue_multiple`), dated by the filings
+    in place of the feed's month ends; a year is labelled with the company's own name for it."""
+    rm = (((out or {}).get("data") or out or {}).get("holding") or {}).get("revenue_multiple") if isinstance(out, dict) else None
+    rm = rm if isinstance(rm, dict) else {}
+    for key, kind in (("years", "annual"), ("quarters", "quarter")):
+        for r in rm.get(key) or []:
+            if isinstance(r, dict):
+                _redate(r, r.get("period"), kind, calendar)
+                if r.get("fiscal"):
+                    r["label"] = r["fiscal"]
+                elif r.get("period") is None:
+                    r.pop("label", None)
+    return out
+
 
 
 def _cash_row(period: Any, end: Any, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -314,11 +392,17 @@ def cash_order(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Dict[str, Any]], ticker: str,
-              quarters: int = 8, years: int = 4) -> Dict[str, Any]:
+              quarters: int = 8, years: int = 4,
+              calendar: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None) -> Dict[str, Any]:
     """Operating cash flow, capital expenditure and free cash flow by fiscal quarter and fiscal year (audit
     2026-11-27, F04 follow-up). Nothing is recomputed here: the quarters are `quarterly_cash` from
     `fundamentals.analyse_financials`, already one quarter alone and already null where free cash flow does not
-    reconcile, and the basis is `quarterly_cash_basis`. A provider exception is left to Toolbox.run."""
+    reconcile, and the basis is `quarterly_cash_basis`. A provider exception is left to Toolbox.run.
+
+    Dates (customer retest 2026-11-30, F04): the statements' own column dates are Yahoo's month ends, so every
+    `period_end` here is the date the company's SEC filing gives the period (`calendar`, ticker to the fiscal
+    calendar of app/figures/periods.py), the date the page's View data shows; null, with a note, where no filing
+    reports the period. The date is never worked out from a calendar quarter."""
     from .analytics import fundamentals
     fin = fundamentals.analyse_financials(statements(ticker))
     if fin.get("available") is not True:
@@ -329,6 +413,20 @@ def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Di
     except Exception:
         currency = "USD"
 
+    try:
+        cal = calendar(ticker) if calendar else None
+    except Exception:                                           # noqa: BLE001 - no filings: no dates, never a guess
+        cal = None
+
+    def dated(row: Dict[str, Any], provider_end: Any, kind: str) -> Dict[str, Any]:
+        end, name = source_period(cal, provider_end, kind)
+        row["period_end"] = end
+        if name:
+            row["period"] = name
+        if end is None:
+            row["period_end_note"] = NO_DATE_NOTE
+        return row
+
     annual = fin.get("annual") or {}
     a_periods = list(fin.get("annual_periods") or [])
     a_fiscal = list(fin.get("annual_fiscal") or [])
@@ -336,7 +434,7 @@ def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Di
     for i, end in enumerate(a_periods[:years]):
         vals = {k: _cash_at(annual.get(k), i) for k in _CASH_LINES}
         if any(v is not None for v in vals.values()):
-            fiscal_years.append(_cash_row(a_fiscal[i] if i < len(a_fiscal) else None, end, vals))
+            fiscal_years.append(dated(_cash_row(a_fiscal[i] if i < len(a_fiscal) else None, end, vals), end, "annual"))
 
     qc = fin.get("quarterly_cash") or {}
     q_periods = list(fin.get("quarterly_periods") or [])
@@ -357,10 +455,11 @@ def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Di
         return body
 
     gone = set(basis.get("fcf_unavailable") or [])
+    no_capex, own = set(basis.get("fcf_no_capex") or []), set(basis.get("fcf_source_own") or [])
     rows: List[Any] = []
     for i, end in enumerate(q_periods[:quarters]):
         vals = {k: _cash_at(qc.get(k), i) for k in _CASH_LINES}
-        row = _cash_row(q_fiscal[i] if i < len(q_fiscal) else None, end, vals)
+        row = dated(_cash_row(q_fiscal[i] if i < len(q_fiscal) else None, end, vals), end, "quarter")
         # an all-null row outside the run of figures is dropped, unless the server has a reason to give for it (a
         # year-to-date quarter with no quarter before it): that quarter is one the reader may ask about
         row["_has"] = any(v is not None for v in vals.values())
@@ -373,11 +472,18 @@ def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Di
                 row["note"] = ("Unavailable for this quarter: the statements give it year to date and the quarter "
                                "before it is not on hand to take it from.")
                 row["_why"] = True
+            elif i in no_capex:
+                row["note"] = NO_CAPEX_NOTE
             elif i in gone:
                 row["note"] = ("Free cash flow is unavailable for this quarter: operating cash flow, capital "
                                "expenditure and free cash flow do not reconcile on the feed.")
+            elif vals["operating_cash_flow"] is not None and vals["capital_expenditure"] is None:
+                row["note"] = "The feed has no capital expenditure figure for this quarter."
             else:
                 row["note"] = "The feed has no figure for this quarter."
+        if i in own:
+            row["free_cash_flow_source_own"] = True
+            row["free_cash_flow_note"] = OWN_FCF_NOTE
         rows.append(row)
     kept = [j for j, r in enumerate(rows) if r["_has"]]
     first, last = (kept[0], kept[-1]) if kept else (0, -1)
@@ -386,7 +492,7 @@ def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Di
         r.pop("_has")
         r.pop("_why")
 
-    fy_date = basis.get("fiscal_year")
+    fy_date = basis.get("fiscal_year")                    # the statements' date for the year: a month end
     fy_label = a_fiscal[a_periods.index(fy_date)] if fy_date in a_periods and a_periods.index(fy_date) < len(a_fiscal) else None
     kind = basis.get("basis")
     if kind == "discrete":
@@ -398,15 +504,20 @@ def cash_flow(statements: Callable[..., Dict[str, Any]], quote: Callable[..., Di
     else:
         said = ("As Yahoo Finance reports each quarter; there are not four quarters of one fiscal year on hand to "
                 "check them against the year's total.")
-    with_numbers = [r["period_end"] for r in rows if any(r[k] is not None for k in _CASH_LINES)]
+    from .figures import periods as periods_mod
+    shown_ends = q_periods[first:last + 1] if kept else []
+    holes = [g["text"] for g in periods_mod.quarter_gaps(cal, shown_ends)]
+    with_numbers = [r["period_end"] for r in rows if r["period_end"] and any(r[k] is not None for k in _CASH_LINES)]
     body.update({
         "as_of": max(with_numbers) if with_numbers else (fiscal_years[0]["period_end"] if fiscal_years else None),
         "quarters": rows,
         "order": cash_order(rows),
-        "basis": {"basis": kind, "fiscal_year": fy_label, "fiscal_year_end": fy_date,
+        "basis": {"basis": kind, "fiscal_year": fy_label, "fiscal_year_end": source_period(cal, fy_date, "annual")[0],
                   "quarters_sum_operating_cash_flow": basis.get("sum"),
                   "fiscal_year_operating_cash_flow": basis.get("annual"), "said": said},
         "fiscal_years": fiscal_years, "fields": CASH_FIELDS})
+    if holes:
+        body["missing_quarters"] = holes
     return body
 
 
@@ -424,5 +535,6 @@ def runners(provider: Any, yf_provider: Any) -> Dict[str, Callable[..., Dict[str
             yf_provider.history, provider.quote, ticker, period, interval),
         "get_filings": lambda ticker, limit: filings(filings_mod.recent, ticker, limit),
         "get_financials": lambda ticker: financials(sec_facts_mod.history, ticker),
-        "get_cash_flow": lambda ticker: cash_flow(yf_provider.financials, provider.quote, ticker),
+        "get_cash_flow": lambda ticker: cash_flow(yf_provider.financials, provider.quote, ticker,
+                                                  calendar=calendar_via(yf_provider)),
     }

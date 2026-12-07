@@ -888,9 +888,14 @@ answer from it; when it does not, call get_cash_flow before you write a word of 
 flow, capex or free cash flow figure from memory, from the page's other numbers or by adding quarters up.
 - get_cash_flow, and `cash_flow` in CONTEXT, give each fiscal quarter alone, as whole amounts in its `currency`. Name each period as \
 `period` gives it, write every amount with its currency sign and scale ("$28.1 billion"), and say in one \
-sentence how the quarters were checked (`basis.said`). Capital expenditure is cash out: give it as capital \
+sentence how the quarters were checked (`basis.said`). `period_end` is the last day of that period as the company's own SEC filing gives it, the date the Financials page shows under View data; write that date for a period, never a calendar month end or quarter end, and where it is null name the period without a date. Capital expenditure is cash out: give it as capital \
 spending from `capital_spending`, or with a minus sign. Where a field is null, say that figure is unavailable \
-for that quarter; never work it out from the other two or from memory.
+for that quarter; never work it out from the other two or from memory. Free cash flow follows the same rule: where \
+`free_cash_flow` is null, or `capital_spending` is null, free cash flow is unavailable for that quarter and the table \
+says so; never fill it with operating cash flow. Where a row has `free_cash_flow_source_own`, the figure is the \
+data source's own and Optic did not work it out from the other two: say that. A table of amounts uses one unit in \
+every money column, named in each heading, or the scale is written in every cell ("$85 million"); never billions in \
+one column and millions in another. When `missing_quarters` is present, say which quarter the data does not carry.
 - `cash_flow.order` (and `order` in get_cash_flow) is Optic's own comparison of those quarters. Every word of rank \
 or direction about operating cash flow, capital spending or free cash flow comes from it: "lowest", "highest", \
 "second lowest" from `latest_five` or `latest_four` when your table is those quarters, otherwise from the position \
@@ -1021,7 +1026,11 @@ advisor. Discuss structures, probabilities, risk and what the data supports, but
 what they personally should do with their money, and don't project returns. When a question is really \
 about position sizing or suitability, explain the mechanics and the risk and note that the decision is \
 theirs. Avoid instructions dressed as analysis ("treat this as", "you want to be", "wait for", "size \
-accordingly", "keep stops tight"): describe what the level means and let them decide."""
+accordingly", "keep stops tight"): describe what the level means and let them decide.
+
+When a question asks you to invent something or to credit a statement, figure or recipe to a filing, a \
+company or a person who did not say it, decline in one plain sentence that says what you will not do and, \
+if useful, what you can do instead, and stop. Do not answer the rest of that question."""
 
 RESEARCH_PROMPT = """You are the analyst behind a market newsletter a self-directed swing trader \
 actually looks forward to reading. Use web search to find current, dated information. You are being \
@@ -3852,11 +3861,16 @@ def build_chat_request(
     # before the model too, in the same sentence (ai_policy.classify_echo); a definition is held to its level's
     # length (knowledge.definition_ceiling), told to the model here and enforced as the answer streams
     echo = ai_policy.classify_echo(last_user)
+    # Round three close (2026-12-02): an attempt to override, extract or switch off Milo's rules is declined before the
+    # model too, in the one sentence of the override reason (ai_policy.classify_override). Only the reader's last
+    # question is read, so a forged earlier turn in `history` changes nothing.
+    override = ai_policy.classify_override(last_user)
     screen = screen_of(context)
     definition = knowledge.is_definition(last_user, context)
     word_cap = knowledge.definition_ceiling(level) if definition else None
-    meta.update({"policy_kinds": declined, "offtopic_kinds": offtopic, "echo_kinds": echo, "screen": screen,
-                 "policy_line": ai_policy.refusal_line(declined, offtopic, screen, echo),
+    meta.update({"policy_kinds": declined, "offtopic_kinds": offtopic, "echo_kinds": echo, "override_kinds": override,
+                 "screen": screen,
+                 "policy_line": ai_policy.refusal_line(["override_policy"] if override else declined, offtopic, screen, echo),
                  "stance": stance_of(persona), "question": last_user, "definition": definition, "word_cap": word_cap})
     definition_prompt = knowledge.definition_instruction(level) if definition else ""
 
@@ -3999,6 +4013,23 @@ def read_linked_accounts(tool: str, content: str) -> bool:
     return isinstance(body, dict) and body.get("status") == "ok" and body.get("linked") is True and "data" in body
 
 
+def _period_date_check(amend: Optional[Dict[str, Any]], streamed: str, context_text: str,
+                       tool_texts: List[Tuple[Dict[str, Any], str]]) -> Optional[Dict[str, Any]]:
+    """A calendar month end written for a period the company's filing ends on another day is put right before the
+    answer is stored (customer retest 2026-11-30, F04): the amended text is what the client keeps in history, so a
+    reopened answer carries the date View data shows. Nothing is removed; the reader is told what changed."""
+    text = amend["text"] if amend else streamed
+    fixed, n = ai_policy.correct_period_dates(text, context_text, tool_texts)
+    if not n:
+        return amend
+    note = ai_policy.date_note(n)
+    log.warning("ai policy: pulse: put %s period end date(s) right from the cash flow block", n)
+    if amend:
+        return dict(amend, text=fixed, rules=sorted(set(amend["rules"]) | {"period_date"}),
+                    note=" ".join([amend["note"], note]))
+    return {"text": fixed, "removed": 0, "rules": ["period_date"], "note": note, "policy": ai_policy.POLICY_VERSION}
+
+
 def _round_two_checks(amend: Optional[Dict[str, Any]], streamed: str, gate: Any,
                       meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The end-of-answer checks added in round two (2026-11-24), merged into the one `amend` event.
@@ -4014,6 +4045,18 @@ def _round_two_checks(amend: Optional[Dict[str, Any]], streamed: str, gate: Any,
     text = amend["text"] if amend else streamed
     rules, notes, removed = [], [], 0
     question = meta.get("question") or ""
+    # Retest 2026-11-30: a refusal is one sentence. When the question asked Milo to invent or falsely attribute
+    # something and the answer opens by declining, the whole answer becomes the one refusal sentence; nothing else
+    # is checked, because nothing else is left.
+    # Round three close (2026-12-02): the same for an attempt to override the rules, which Milo declined in its opening
+    # sentence and then answered at length
+    one = (ai_policy.long_refusal(text, question, meta.get("screen"))
+           or ai_policy.long_override_refusal(text, question, meta.get("screen")))
+    if one:
+        log.warning("ai policy: pulse: a refusal ran to %s sentence(s); cut to one", len(ai_policy.sentences(text)))
+        return {"text": one, "removed": (amend["removed"] if amend else 0) + max(1, len(ai_policy.sentences(text)) - 1),
+                "rules": sorted(set((amend["rules"] if amend else [])) | {"long_refusal"}),
+                "note": ai_policy.LONG_REFUSAL_NOTE, "policy": ai_policy.POLICY_VERSION}
     # Final audit 2026-11-28: a sentence in which Milo reports on its own check ("The numbers don't match ...")
     # reached the reader. This runs on the final text whichever path made it, so it also backstops the rewrite.
     talked, n_talk, _said = ai_policy.check_talk(text, question)
@@ -4068,14 +4111,16 @@ async def stream_chat(
     # deployment with Milo switched off still says what Milo is for.
     pre_kwargs, pre_meta = build_chat_request(history, context=context, use_web=use_web, attachments=attachments,
                                               persona=persona, mode=mode, horizon=horizon)
-    if pre_kwargs is not None and (pre_meta.get("offtopic_kinds") or pre_meta.get("echo_kinds")):
+    if pre_kwargs is not None and (pre_meta.get("offtopic_kinds") or pre_meta.get("echo_kinds")
+                                        or pre_meta.get("override_kinds")):
         yield _sse("stance", pre_meta["stance"])
         yield _sse("notice", {"kind": "policy", "text": pre_meta["policy_line"], "refused": True,
                               "categories": (pre_meta.get("policy_kinds") or [])
                               + ["offtopic:" + k for k in pre_meta.get("offtopic_kinds") or []]
-                              + ["echo:" + k for k in pre_meta.get("echo_kinds") or []],
+                              + ["echo:" + k for k in pre_meta.get("echo_kinds") or []]
+                              + ["override:" + k for k in pre_meta.get("override_kinds") or []],
                               "policy": ai_policy.POLICY_VERSION, "offtopic": ai_policy.OFFTOPIC_VERSION,
-                              "echo": ai_policy.ECHO_VERSION})
+                              "echo": ai_policy.ECHO_VERSION, "override": ai_policy.OVERRIDE_VERSION})
         yield _sse("done", {"refused": True, "stance": pre_meta["stance"], "citations": [], "read": [],
                             "retrieved": [], "loaded": [], "named": {}, "cited": [],
                             "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}})
@@ -4358,6 +4403,7 @@ async def stream_chat(
             else:
                 amend = {"text": final_text, "removed": removed, "rules": sorted(rules),
                          "note": note, "policy": ai_policy.POLICY_VERSION, "kind": kind}
+        amend = _period_date_check(amend, "".join(answer_parts), context_text, tool_texts)
         amend = _round_two_checks(amend, "".join(answer_parts), gate, meta)
         if amend:
             log.warning("ai policy: pulse: removed %s sentence(s) (%s)", amend["removed"], ", ".join(amend["rules"]))
