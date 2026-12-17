@@ -117,11 +117,13 @@ export function sectionHTML(sym) {
   if (TL.err && !d) {
     return html`${head}${failed('Company events', null, { body: `${clean(String(TL.err.message || 'The server did not answer.').replace(/\.?$/, '.'))} The rest of the page is unaffected.`, retryAttr: 'data-tl-retry' })}`;
   }
-  const failed = (d.types || []).filter((t) => t.state === 'failed');
+  // `unanswered`, never `failed`: a local of that name shadowed the imported failed() for the whole function, so the
+  // error branch above hit its temporal dead zone and threw instead of drawing Try again (2026-12-17)
+  const unanswered = (d.types || []).filter((t) => t.state === 'failed');
   const reach = (d.types || []).filter((t) => (TL.kind === 'all' || t.id === TL.kind) && t.state !== 'failed' && (t.reach || t.partial || t.absent));
   const left = Math.max(0, (d.total || 0) - TL.items.length);
   return html`${head}${controls(d)}
-    ${failed.length ? html`<div class="tl-failed stale" role="status"><p>Not every source answered. ${failed.map((t) => `${clean(t.label)}: ${clean(t.failed)}`).join(' ')} The entries below are from the other ${d.answered} sources.</p><button type="button" class="btn btn-sm" data-tl-retry>Try again</button></div>` : ''}
+    ${unanswered.length ? html`<div class="tl-failed stale" role="status"><p>Not every source answered. ${unanswered.map((t) => `${clean(t.label)}: ${clean(t.failed)}`).join(' ')} The entries below are from the other ${d.answered} sources.</p><button type="button" class="btn btn-sm" data-tl-retry>Try again</button></div>` : ''}
     ${reach.length ? html`<ul class="tl-reach">${reach.map((t) => html`<li><b>${t.label}</b>: ${clean([t.partial, t.absent, t.reach].filter(Boolean).join(' '))}</li>`)}</ul>` : ''}
     <div class="tl-list-wrap" aria-busy="${TL.loading ? 'true' : 'false'}">${!d.total ? emptyFor(d) : html`<ol class="tl-list" aria-label="${TL.kind === 'all' ? 'Company events' : `${(TYPES.find((x) => x[0] === TL.kind) || [])[1] || ''} events`}, newest first">${TL.items.map((e) => entryHTML(e, sym, Object.fromEntries((d.types || []).map((t) => [t.id, t.dates]))))}</ol>`}</div>
     ${d.total ? html`<p class="tl-count">Showing ${TL.items.length} of ${d.total}.${left ? html` <button type="button" class="btn btn-sm" data-tl-more ${TL.more ? raw('disabled') : ''}>${TL.more ? 'Loading' : `Show ${Math.min(PER, left)} older`}</button>` : ''}</p>` : ''}
